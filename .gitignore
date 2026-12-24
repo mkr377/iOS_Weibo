@@ -1,0 +1,16 @@
+# Xcode
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserdata/
+*.ipa
+Payload/
+
+# macOS
+.DS_Store
+
+# Secrets / local data
+*.p12
+*.mobileprovision
+*.cer
