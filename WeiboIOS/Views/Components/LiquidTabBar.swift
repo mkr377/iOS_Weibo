@@ -31,6 +31,223 @@ enum MainTab: Int, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - True Continuous 0%..100% Variable Backdrop Blur (Matches Android 0..26dp Blur)
+
+final class VariableIntensityVisualEffectView: UIVisualEffectView {
+    private var animator: UIViewPropertyAnimator?
+    private var currentIntensity: CGFloat = 0
+    private var currentIsDark: Bool = false
+
+    override init(effect: UIVisualEffect?) {
+        super.init(effect: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        animator?.stopAnimation(true)
+        animator = nil
+    }
+
+    func update(intensity: Double, isDark: Bool) {
+        let clamped = CGFloat(min(max(intensity, 0.0), 1.0))
+        let styleChanged = (isDark != currentIsDark)
+        if !styleChanged && abs(clamped - currentIntensity) < 0.002 && (clamped <= 0.004 || animator != nil) {
+            return
+        }
+        currentIntensity = clamped
+        currentIsDark = isDark
+
+        if clamped <= 0.004 {
+            animator?.stopAnimation(true)
+            animator = nil
+            self.effect = nil
+            return
+        }
+
+        let mappedFraction = min(max(CGFloat(pow(Double(clamped), 1.32) * 0.86), 0.001), 0.999)
+        if !styleChanged, let existing = animator {
+            existing.fractionComplete = mappedFraction
+        } else {
+            rebuildBlur()
+        }
+    }
+
+    @objc private func handleWillEnterForeground() {
+        rebuildBlur()
+    }
+
+    private func rebuildBlur() {
+        animator?.stopAnimation(true)
+        animator = nil
+
+        guard currentIntensity > 0.004 else {
+            self.effect = nil
+            return
+        }
+
+        let targetStyle: UIBlurEffect.Style = currentIsDark ? .dark : .light
+        let blurEffect = UIBlurEffect(style: targetStyle)
+        self.effect = nil
+
+        // Perceptual curve mapping 0..1 to roughly 0..26pt backdrop blur (matching Android 26dp * frost)
+        let mappedFraction = CGFloat(pow(Double(currentIntensity), 1.32) * 0.86)
+
+        let propAnimator = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak self] in
+            self?.effect = blurEffect
+        }
+        propAnimator.pausesOnCompletion = true
+        propAnimator.fractionComplete = min(max(mappedFraction, 0.001), 0.999)
+        self.animator = propAnimator
+    }
+}
+
+struct VariableBlurView: UIViewRepresentable {
+    let intensity: Double
+    let isDark: Bool
+
+    func makeUIView(context: Context) -> VariableIntensityVisualEffectView {
+        let view = VariableIntensityVisualEffectView(effect: nil)
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.update(intensity: intensity, isDark: isDark)
+        return view
+    }
+
+    func updateUIView(_ uiView: VariableIntensityVisualEffectView, context: Context) {
+        uiView.update(intensity: intensity, isDark: isDark)
+    }
+}
+
+// MARK: - Shared Liquid Glass Surface (Exact Formula Parity With Android BottomBarGlassSettings.kt)
+
+struct LiquidGlassSurface: View {
+    let cornerRadius: CGFloat
+    let frostAmount: Double
+    let glassAmount: Double
+    var showShadow: Bool = true
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let frost = min(max(frostAmount, 0.0), 1.0)
+        let glass = min(max(glassAmount, 0.0), 1.0)
+        let isLight = colorScheme == .light
+
+        // Android exact formulas:
+        // surfaceAlpha = 0.60 * frost (light: #F6F6F9, dark: #1C1C20 * 1.07 capped at 0.70)
+        let surfaceAlpha = 0.60 * frost
+        let surfaceColor = isLight
+            ? Color(hex: 0xF6F6F9).opacity(surfaceAlpha)
+            : Color(hex: 0x1C1C20).opacity(min(surfaceAlpha * 1.07, 0.70))
+
+        let topSheen = Color.white.opacity((isLight ? 0.14 : 0.06) * frost)
+        let hairlineBorder = isLight
+            ? Color.black.opacity(0.06 * frost)
+            : Color.white.opacity(0.12 * frost)
+
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        ZStack {
+            // 1. Continuous variable backdrop blur (0% = completely clear 0pt, 100% = ~26pt)
+            VariableBlurView(intensity: frost, isDark: !isLight)
+                .clipShape(shape)
+
+            // 2. Android-matched tinted glass surface
+            shape.fill(surfaceColor)
+
+            // 3. Soft vertical top sheen
+            if frost > 0.004 {
+                shape.fill(
+                    LinearGradient(
+                        colors: [topSheen, .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+
+            // 4. Frosted specular rim when frost > 0 & glass == 0
+            if frost > 0.004 && glass <= 0.004 {
+                shape.strokeBorder(
+                    Color.white.opacity((isLight ? 0.42 : 0.10) * frost),
+                    lineWidth: 0.75
+                )
+                shape.strokeBorder(hairlineBorder, lineWidth: 0.75)
+            } else if frost > 0.004 {
+                shape.strokeBorder(hairlineBorder, lineWidth: 0.75)
+            }
+
+            // 5. Liquid Glass edge refraction & specular dispersion when glassAmount > 0
+            if glass > 0.004 {
+                // Top-left to bottom-right refractive rim highlight
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: isLight
+                            ? [
+                                Color.white.opacity(0.45 + 0.50 * glass),
+                                Color.white.opacity(0.08 * glass),
+                                Color.black.opacity(0.06 * glass),
+                                Color.white.opacity(0.32 + 0.45 * glass),
+                            ]
+                            : [
+                                Color.white.opacity(0.28 + 0.45 * glass),
+                                Color.white.opacity(0.05 * glass),
+                                Color.black.opacity(0.18 * glass),
+                                Color.white.opacity(0.20 + 0.35 * glass),
+                            ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9 + 1.35 * glass
+                )
+
+                // Inner curved lens refraction arc (top highlight + bottom caustic)
+                shape
+                    .inset(by: 1.5)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity((isLight ? 0.35 : 0.22) * glass),
+                                .clear,
+                                .clear,
+                                Color.white.opacity((isLight ? 0.20 : 0.12) * glass),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.2 + 1.8 * glass
+                    )
+                    .blur(radius: 0.6 + 1.2 * glass)
+                    .clipShape(shape)
+            } else if frost <= 0.004 {
+                // At 0% frost & 0% glass: barely visible glass contour so bar boundaries stay legible
+                shape.strokeBorder(
+                    isLight ? Color.black.opacity(0.06) : Color.white.opacity(0.10),
+                    lineWidth: 0.5
+                )
+            }
+        }
+        .shadow(
+            color: showShadow
+                ? Color.black.opacity((isLight ? 0.10 : 0.30) * max(0.35, max(frost, glass)))
+                : .clear,
+            radius: 18,
+            x: 0,
+            y: 5
+        )
+    }
+}
+
 // MARK: - Original iOS Liquid Frosted Capsule Tab Bar (Zero Scale-Up On Tap/Drag)
 
 struct LiquidTabBar: View {
@@ -45,28 +262,33 @@ struct LiquidTabBar: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var dragHoverIndex: Int?
+    @State private var isPressing = false
 
     private let barHeight: CGFloat = 64
 
     var body: some View {
-        let tabs = visibleTabs.isEmpty ? MainTab.allCases : visibleTabs
+        let tabs = visibleTabs.ifEmpty(MainTab.allCases)
         let activeIndex = tabs.firstIndex(of: selectedTab) ?? 0
         let displayIndex = dragHoverIndex ?? activeIndex
 
         GeometryReader { geo in
-            let horizontalInset: CGFloat = 5
+            let horizontalInset: CGFloat = 4
             let usableWidth = max(1, geo.size.width - horizontalInset * 2)
             let slotWidth = usableWidth / CGFloat(tabs.count)
-            let pillWidth = max(56, slotWidth - 2)
+            let pillWidth = max(56, slotWidth)
             let pillCenterX = horizontalInset + slotWidth * (CGFloat(displayIndex) + 0.5)
 
             ZStack(alignment: .leading) {
-                // Base iOS frosted liquid capsule
-                liquidBarBackground
+                // Exact Android-matched Liquid Glass backdrop
+                LiquidGlassSurface(
+                    cornerRadius: barHeight / 2,
+                    frostAmount: theme.bottomBarFrostAmount,
+                    glassAmount: theme.bottomBarGlassAmount
+                )
 
-                // Sliding glass selection capsule (no magnification/zoom)
+                // Exact Android-matched selection pill (height 56pt, alpha 0.075 light / 0.13 dark, zero scale-up)
                 selectionCapsule
-                    .frame(width: pillWidth, height: barHeight - 10)
+                    .frame(width: pillWidth, height: 56)
                     .position(x: pillCenterX, y: barHeight / 2)
                     .animation(.spring(response: 0.30, dampingFraction: 0.82), value: displayIndex)
 
@@ -97,6 +319,7 @@ struct LiquidTabBar: View {
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
                         guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        isPressing = true
                         let localX = value.location.x - horizontalInset
                         let rawIdx = Int(floor(localX / slotWidth))
                         let clamped = min(max(rawIdx, 0), tabs.count - 1)
@@ -107,6 +330,7 @@ struct LiquidTabBar: View {
                         }
                     }
                     .onEnded { _ in
+                        isPressing = false
                         if let target = dragHoverIndex, tabs.indices.contains(target) {
                             onTapTab(tabs[target])
                         }
@@ -119,64 +343,12 @@ struct LiquidTabBar: View {
         .padding(.bottom, 8)
     }
 
-    private var liquidBarBackground: some View {
-        let frost = min(max(theme.bottomBarFrostAmount, 0.15), 1.0)
-        let glass = min(max(theme.bottomBarGlassAmount, 0.0), 1.0)
-        let tintAlpha = colorScheme == .dark
-            ? (0.28 + frost * 0.34)
-            : (0.36 + frost * 0.34)
-        let borderOpacity = colorScheme == .dark
-            ? (0.14 + glass * 0.14)
-            : (0.45 + glass * 0.30)
-
-        return Capsule()
-            .fill(.ultraThinMaterial)
-            .overlay(
-                Capsule()
-                    .fill(
-                        colorScheme == .dark
-                            ? Color(hex: 0x1C1C1E).opacity(tintAlpha)
-                            : Color.white.opacity(tintAlpha)
-                    )
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: colorScheme == .dark
-                                ? [Color.white.opacity(borderOpacity), Color.white.opacity(0.06)]
-                                : [Color.white.opacity(borderOpacity), Color.black.opacity(0.07)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-            )
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.11),
-                radius: 16,
-                x: 0,
-                y: 6
-            )
-    }
-
     private var selectionCapsule: some View {
-        let glass = min(max(theme.bottomBarGlassAmount, 0.0), 1.0)
-        return Capsule()
-            .fill(
-                colorScheme == .dark
-                    ? Color.white.opacity(0.11 + glass * 0.06)
-                    : Color.black.opacity(0.055 + glass * 0.03)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        colorScheme == .dark
-                            ? Color.white.opacity(0.14)
-                            : Color.white.opacity(0.75),
-                        lineWidth: 0.6
-                    )
-            )
+        let pressDelta = isPressing ? 1.0 : 0.0
+        let fill: Color = colorScheme == .light
+            ? Color.black.opacity(0.075 + 0.03 * pressDelta)
+            : Color.white.opacity(0.13 + 0.05 * pressDelta)
+        return Capsule().fill(fill)
     }
 
     private func tabItemView(tab: MainTab, isHighlighted: Bool) -> some View {
@@ -200,6 +372,12 @@ struct LiquidTabBar: View {
                 .minimumScaleFactor(0.8)
         }
         .padding(.horizontal, 4)
+    }
+}
+
+private extension Array {
+    func ifEmpty(_ fallback: [Element]) -> [Element] {
+        isEmpty ? fallback : self
     }
 }
 
@@ -267,22 +445,13 @@ struct TimelineMenuOverlay: View {
             .frame(width: 168)
             .frame(maxHeight: 480)
             .fixedSize(horizontal: false, vertical: true)
-            .background {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(.regularMaterial)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .fill(colorScheme == .dark ? Color(hex: 0x1C1C1E).opacity(0.45) : Color.white.opacity(0.42))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(
-                                colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.75),
-                                lineWidth: 0.75
-                            )
-                    )
-            }
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.16), radius: 22, x: 0, y: 10)
+            .background(
+                LiquidGlassSurface(
+                    cornerRadius: 24,
+                    frostAmount: max(theme.bottomBarFrostAmount, 0.55),
+                    glassAmount: theme.bottomBarGlassAmount
+                )
+            )
             .padding(.leading, 22)
             .padding(.bottom, 80)
             .transition(

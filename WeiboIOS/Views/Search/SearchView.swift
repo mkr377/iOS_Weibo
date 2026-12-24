@@ -483,22 +483,13 @@ struct SearchView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 44)
-        .background {
-            Capsule()
-                .fill(.regularMaterial)
-                .overlay(
-                    Capsule()
-                        .fill(colorScheme == .dark ? Color(hex: 0x1C1C1E).opacity(0.45) : Color.white.opacity(0.48))
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.72),
-                            lineWidth: 0.75
-                        )
-                )
-        }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.10), radius: 14, x: 0, y: 5)
+        .background(
+            LiquidGlassSurface(
+                cornerRadius: 22,
+                frostAmount: theme.bottomBarFrostAmount,
+                glassAmount: theme.bottomBarGlassAmount
+            )
+        )
     }
 
     private var suggestionOverlayPanel: some View {

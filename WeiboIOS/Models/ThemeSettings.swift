@@ -176,10 +176,10 @@ final class ThemeSettings {
         didSet { defaults.set(showComposeTab, forKey: "show_compose_tab") }
     }
     var bottomBarFrostAmount: Double {
-        didSet { defaults.set(bottomBarFrostAmount, forKey: "bottom_bar_frost_amount") }
+        didSet { defaults.set(bottomBarFrostAmount, forKey: "bottom_bar_frost_amount_v2") }
     }
     var bottomBarGlassAmount: Double {
-        didSet { defaults.set(bottomBarGlassAmount, forKey: "bottom_bar_glass_amount") }
+        didSet { defaults.set(bottomBarGlassAmount, forKey: "bottom_bar_glass_amount_v2") }
     }
     var refreshReturnToTop: Bool {
         didSet { defaults.set(refreshReturnToTop, forKey: "refresh_return_to_top") }
@@ -229,10 +229,10 @@ final class ThemeSettings {
         self.autoHideTabBar = defaults.object(forKey: "auto_hide_tab_bar") as? Bool ?? false
         self.showMessagesTab = defaults.object(forKey: "show_messages_tab") as? Bool ?? true
         self.showComposeTab = defaults.object(forKey: "show_compose_tab") as? Bool ?? true
-        let frost = defaults.object(forKey: "bottom_bar_frost_amount") as? Double
-        self.bottomBarFrostAmount = frost ?? 0.68
-        let glass = defaults.object(forKey: "bottom_bar_glass_amount") as? Double
-        self.bottomBarGlassAmount = glass ?? 0.50
+        let frost = defaults.object(forKey: "bottom_bar_frost_amount_v2") as? Double
+        self.bottomBarFrostAmount = min(max(frost ?? 0.75, 0.0), 1.0)
+        let glass = defaults.object(forKey: "bottom_bar_glass_amount_v2") as? Double
+        self.bottomBarGlassAmount = min(max(glass ?? 0.0, 0.0), 1.0)
         self.refreshReturnToTop = defaults.object(forKey: "refresh_return_to_top") as? Bool ?? true
         self.showFeedPositionIndicator = defaults.object(forKey: "show_feed_position_indicator") as? Bool ?? true
         self.showCommentLikes = defaults.object(forKey: "show_comment_likes") as? Bool ?? true

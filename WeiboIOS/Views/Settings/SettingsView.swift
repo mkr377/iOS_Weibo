@@ -11,6 +11,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var accountExpanded = true
+    @State private var glassExpanded = false
     @State private var imageExpanded = false
     @State private var typographyExpanded = false
     @State private var appearanceExpanded = false
@@ -298,47 +299,144 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 3. Bottom Bar Frost & Glass Sliders Card
+    // MARK: - 3. Bottom Bar Liquid Glass Card (Exact Parity With Android SettingsBottomBarGlassCard)
 
     private var bottomBarGlassCard: some View {
         @Bindable var theme = theme
+        let frostPct = Int((theme.bottomBarFrostAmount * 100).rounded())
+        let glassPct = Int((theme.bottomBarGlassAmount * 100).rounded())
+
         return settingsCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("底栏磨砂效果")
-                    .font(.system(size: 15.5, weight: .medium))
-                    .foregroundStyle(AppPalette.primaryText(colorScheme))
+            expandableHeader(
+                title: "底栏 Liquid Glass",
+                subtitle: "展开调整底栏磨砂和玻璃效果",
+                trailingText: "\(frostPct)% / \(glassPct)%",
+                expanded: $glassExpanded
+            )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("磨砂浓度")
-                            .font(.system(size: 13))
-                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
-                        Spacer()
-                        Text("\(Int(theme.bottomBarFrostAmount * 100))%")
-                            .font(.system(size: 12.5).monospacedDigit())
-                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
-                    }
-                    Slider(value: $theme.bottomBarFrostAmount, in: 0.2...1.0)
-                        .tint(theme.accentColor)
+            if glassExpanded {
+                cardDivider
+
+                VStack(alignment: .leading, spacing: 14) {
+                    glassSliderRow(
+                        title: "磨砂效果",
+                        value: $theme.bottomBarFrostAmount,
+                        leftLabel: "透明",
+                        rightLabel: "磨砂"
+                    )
+
+                    Rectangle()
+                        .fill(AppPalette.divider(colorScheme).opacity(0.45))
+                        .frame(height: 0.5)
+
+                    glassSliderRow(
+                        title: "玻璃效果",
+                        value: $theme.bottomBarGlassAmount,
+                        leftLabel: "无折射",
+                        rightLabel: "强折射"
+                    )
+
+                    // Live preview of the floating bottom bar over sample feed text & color blocks
+                    bottomBarGlassPreview
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        }
+    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("玻璃高光")
-                            .font(.system(size: 13))
-                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
-                        Spacer()
-                        Text("\(Int(theme.bottomBarGlassAmount * 100))%")
-                            .font(.system(size: 12.5).monospacedDigit())
-                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
+    private func glassSliderRow(
+        title: String,
+        value: Binding<Double>,
+        leftLabel: String,
+        rightLabel: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(AppPalette.primaryText(colorScheme))
+                Spacer()
+                Text("\(Int((min(max(value.wrappedValue, 0), 1) * 100).rounded()))%")
+                    .font(.system(size: 12.5).monospacedDigit())
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+            }
+
+            HStack(spacing: 8) {
+                Text(leftLabel)
+                    .font(.system(size: 12))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .frame(width: 40, alignment: .leading)
+
+                Slider(value: value, in: 0.0...1.0)
+                    .tint(theme.accentColor)
+
+                Text(rightLabel)
+                    .font(.system(size: 12))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .frame(width: 40, alignment: .trailing)
+            }
+        }
+    }
+
+    private var bottomBarGlassPreview: some View {
+        ZStack {
+            // Simulated colorful feed content underneath the glass bar
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.accentColor.opacity(0.75))
+                    .frame(width: 64, height: 52)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("底栏玻璃实时预览 · 滑动上方滑块对比")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AppPalette.primaryText(colorScheme))
+                    Text("#微博热搜# @实时效果 0% 为透明，100% 为磨砂")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(AppPalette.topicBlue)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 80)
+            .background(AppPalette.quotedBackground(colorScheme))
+
+            // Live mini bottom bar using the exact LiquidGlassSurface
+            HStack(spacing: 0) {
+                ForEach(["最新微博", "搜索", "我的"], id: \.self) { label in
+                    let isFirst = label == "最新微博"
+                    VStack(spacing: 2) {
+                        Image(isFirst ? "tab_home" : (label == "搜索" ? "tab_search" : "tab_mine"))
+                            .renderingMode(.template)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                        Text(label)
+                            .font(.system(size: 9.5, weight: isFirst ? .semibold : .regular))
                     }
-                    Slider(value: $theme.bottomBarGlassAmount, in: 0.0...1.0)
-                        .tint(theme.accentColor)
+                    .foregroundStyle(isFirst ? theme.accentColor : (colorScheme == .dark ? Color(hex: 0xD0D0D0) : Color(hex: 0x111111)))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .background {
+                        if isFirst {
+                            Capsule()
+                                .fill(colorScheme == .light ? Color.black.opacity(0.075) : Color.white.opacity(0.13))
+                        }
+                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
+            .padding(.horizontal, 4)
+            .frame(height: 54)
+            .background(
+                LiquidGlassSurface(
+                    cornerRadius: 27,
+                    frostAmount: theme.bottomBarFrostAmount,
+                    glassAmount: theme.bottomBarGlassAmount,
+                    showShadow: true
+                )
+            )
+            .padding(.horizontal, 10)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     // MARK: - 4. Image Quality Card
