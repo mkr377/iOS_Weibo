@@ -34,6 +34,7 @@ struct ProfileView: View {
     @State private var postsPage: Int = 1
     @State private var photos: [FeedImage] = []
     @State private var subpageId = UUID()
+    @State private var loadedSessionKey: String?
     @State private var likedPosts: [FeedItem] = []
     @State private var isLoading = false
     @State private var isLoadingMore = false
@@ -151,7 +152,11 @@ struct ProfileView: View {
                     )
 
                     if let cover = profile?.coverUrl, !cover.isEmpty {
-                        WeiboRemoteImage(urlString: cover, contentMode: .fill)
+                        WeiboRemoteImage(
+                            urlString: cover,
+                            contentMode: .fill,
+                            keepPreviousImageWhileLoading: true
+                        )
                             .frame(maxWidth: .infinity)
                             .frame(height: coverHeight)
                             .clipped()
@@ -300,7 +305,8 @@ struct ProfileView: View {
                 size: avatarSize,
                 verification: profile?.verification,
                 borderWidth: 2.5,
-                borderColor: AppPalette.surface(colorScheme)
+                borderColor: AppPalette.surface(colorScheme),
+                keepPreviousImageWhileLoading: true
             )
             .padding(.leading, 16)
             .offset(y: coverHeight - avatarOverlap)
@@ -485,7 +491,18 @@ struct ProfileView: View {
 
     private func loadProfile(force: Bool) async {
         guard !uid.isEmpty else { return }
-        if !force, profile == nil, let cached = TimelineCacheStore.shared.readProfile(uid: uid) {
+        let loadKey = "\(uid)-\(accountStore.sessionEpoch)"
+        if !force, loadedSessionKey == loadKey, profile != nil {
+            return
+        }
+        let isAccountSwitch = loadedSessionKey != nil && loadedSessionKey != loadKey
+        loadedSessionKey = loadKey
+        if isAccountSwitch {
+            profile = TimelineCacheStore.shared.readProfile(uid: uid)
+            posts = []
+            photos = []
+            likedPosts = []
+        } else if !force, profile == nil, let cached = TimelineCacheStore.shared.readProfile(uid: uid) {
             profile = cached
         }
         isLoading = true

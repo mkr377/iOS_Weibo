@@ -32,18 +32,42 @@ final class WeiboImageLoader: @unchecked Sendable {
 
     private let ioQueue = DispatchQueue(label: "com.weibo.ios.image.disk", qos: .utility)
 
+    /// Strips transient Weibo CDN mirror digits (tvax1..4/wx1..4) and signature query parameters (Expires/ssig/KID)
+    /// so identical images/avatars reuse memory & disk cache across API refreshes.
+    func cacheKey(for urlString: String) -> String {
+        guard var comps = URLComponents(string: urlString),
+              let host = comps.host?.lowercased(),
+              (host.contains("sinaimg.cn") || host.contains("weibocdn.com")) else {
+            return urlString
+        }
+        let normalizedHost = host.replacingOccurrences(
+            of: #"^(tvax|tva|wx|ww|ws)\d+\."#,
+            with: "$1.",
+            options: .regularExpression
+        )
+        comps.host = normalizedHost
+        if let items = comps.queryItems, !items.isEmpty {
+            let transientKeys: Set<String> = ["expires", "ssig", "kid"]
+            let filtered = items.filter { !transientKeys.contains($0.name.lowercased()) }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        return comps.string ?? urlString
+    }
+
     func cachedImage(for urlString: String) -> UIImage? {
-        memoryCache.object(forKey: urlString as NSString)
+        let key = cacheKey(for: urlString) as NSString
+        return memoryCache.object(forKey: key)
     }
 
     func loadImage(from urlString: String) async -> UIImage? {
         guard !urlString.isEmpty, let url = URL(string: urlString) else { return nil }
-        let key = urlString as NSString
+        let stableKey = cacheKey(for: urlString)
+        let key = stableKey as NSString
         if let mem = memoryCache.object(forKey: key) {
             return mem
         }
 
-        let diskURL = diskFileURL(for: urlString)
+        let diskURL = diskFileURL(for: stableKey)
         if let diskData = await readDisk(at: diskURL),
            let decoded = UIImage(data: diskData) {
             cacheInMemory(decoded, forKey: key)
@@ -76,7 +100,7 @@ final class WeiboImageLoader: @unchecked Sendable {
         guard let url = URL(string: urlString) else {
             throw WeiboClientError.invalidURL
         }
-        let diskURL = diskFileURL(for: urlString)
+        let diskURL = diskFileURL(for: cacheKey(for: urlString))
         if let diskData = await readDisk(at: diskURL) {
             return diskData
         }
@@ -147,10 +171,16 @@ struct WeiboRemoteImage: View {
     var fallbackUrlString: String? = nil
     var contentMode: ContentMode = .fill
     var placeholderColor: Color? = nil
+    var keepPreviousImageWhileLoading: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var image: UIImage?
-    @State private var loadedUrl: String?
+    @State private var loadedCacheKey: String?
+
+    private var targetCacheKey: String {
+        guard let urlString, !urlString.isEmpty else { return "" }
+        return WeiboImageLoader.shared.cacheKey(for: urlString)
+    }
 
     var body: some View {
         Group {
@@ -162,40 +192,48 @@ struct WeiboRemoteImage: View {
                 (placeholderColor ?? AppPalette.surfaceContainer(colorScheme))
             }
         }
-        .task(id: urlString ?? "") {
+        .task(id: targetCacheKey) {
             await loadIfNeeded()
         }
     }
 
     private var currentImage: UIImage? {
-        if let urlString, let cached = WeiboImageLoader.shared.cachedImage(for: urlString) {
+        if let urlString, !urlString.isEmpty,
+           let cached = WeiboImageLoader.shared.cachedImage(for: urlString) {
             return cached
         }
-        if let image, loadedUrl == urlString {
+        if let image, !targetCacheKey.isEmpty, loadedCacheKey == targetCacheKey {
             return image
         }
-        if let fallbackUrlString, let cached = WeiboImageLoader.shared.cachedImage(for: fallbackUrlString) {
+        if let fallbackUrlString, !fallbackUrlString.isEmpty,
+           let cached = WeiboImageLoader.shared.cachedImage(for: fallbackUrlString) {
             return cached
+        }
+        if keepPreviousImageWhileLoading, let image {
+            return image
         }
         return nil
     }
 
     private func loadIfNeeded() async {
         guard let urlString, !urlString.isEmpty else { return }
+        let key = WeiboImageLoader.shared.cacheKey(for: urlString)
         if let cached = WeiboImageLoader.shared.cachedImage(for: urlString) {
-            image = cached
-            loadedUrl = urlString
+            if loadedCacheKey != key || image !== cached {
+                image = cached
+                loadedCacheKey = key
+            }
             return
         }
         if let fetched = await WeiboImageLoader.shared.loadImage(from: urlString) {
             image = fetched
-            loadedUrl = urlString
+            loadedCacheKey = key
             return
         }
         if let fallbackUrlString, !fallbackUrlString.isEmpty, fallbackUrlString != urlString,
            let fetched = await WeiboImageLoader.shared.loadImage(from: fallbackUrlString) {
             image = fetched
-            loadedUrl = urlString
+            loadedCacheKey = key
         }
     }
 }
@@ -208,6 +246,7 @@ struct WeiboAvatarView: View {
     var verification: UserVerification? = nil
     var borderWidth: CGFloat = 0
     var borderColor: Color = .clear
+    var keepPreviousImageWhileLoading: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -218,7 +257,8 @@ struct WeiboAvatarView: View {
                     WeiboRemoteImage(
                         urlString: urlString,
                         contentMode: .fill,
-                        placeholderColor: AppPalette.surfaceContainer(colorScheme)
+                        placeholderColor: AppPalette.surfaceContainer(colorScheme),
+                        keepPreviousImageWhileLoading: keepPreviousImageWhileLoading
                     )
                 } else {
                     Circle()

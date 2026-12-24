@@ -12,6 +12,7 @@ struct HomeTimelineView: View {
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var expandingIds: Set<String> = []
+    @State private var loadedChannelKey: String?
 
     @State private var visibleIndex: Int = 1
     @State private var showPositionPill = false
@@ -186,12 +187,18 @@ struct HomeTimelineView: View {
 
     private func loadChannelFromCacheThenRefresh() async {
         guard accountStore.isLoggedIn, let uid = accountStore.activeUid else {
+            loadedChannelKey = nil
             items = []
             nextCursor = nil
             isLoading = false
             return
         }
         let selection = coordinator.timelineSelection
+        let channelKey = "\(selection.cacheKey)-\(uid)-\(accountStore.sessionEpoch)"
+        if loadedChannelKey == channelKey && !items.isEmpty {
+            return
+        }
+        loadedChannelKey = channelKey
         if let cached = TimelineCacheStore.shared.read(uid: uid, selection: selection), !cached.items.isEmpty {
             items = cached.items
             nextCursor = cached.nextCursor
