@@ -33,6 +33,7 @@ struct StatusDetailView: View {
 
     @State private var likeUsers: [SearchUserItem] = []
     @State private var likesPage: Int? = 1
+    @State private var subpageId = UUID()
     @State private var isLoadingLikes = false
 
     @State private var gallerySelection: GallerySelection?
@@ -114,8 +115,8 @@ struct StatusDetailView: View {
             bottomComposerBar
         }
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { coordinator.activeSubpageDepth += 1 }
-        .onDisappear { coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1) }
+        .onAppear { coordinator.enterSubpage(subpageId) }
+        .onDisappear { coordinator.leaveSubpage(subpageId) }
         .fullScreenCover(item: $gallerySelection) { sel in
             ImageGalleryView(images: sel.images, initialIndex: sel.index)
         }

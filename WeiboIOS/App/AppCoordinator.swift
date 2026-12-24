@@ -10,7 +10,7 @@ final class AppCoordinator {
     var timelineMenuExpanded: Bool = false
 
     var isTabBarHiddenByScroll: Bool = false
-    var activeSubpageDepth: Int = 0
+    private(set) var activeSubpageIDs: Set<UUID> = []
 
     var showLoginSheet: Bool = false
     var addingSecondaryAccount: Bool = false
@@ -25,7 +25,15 @@ final class AppCoordinator {
     private var toastDismissTask: Task<Void, Never>?
 
     var shouldShowBottomBar: Bool {
-        activeSubpageDepth == 0 && !isTabBarHiddenByScroll
+        activeSubpageIDs.isEmpty && !isTabBarHiddenByScroll
+    }
+
+    func enterSubpage(_ id: UUID) {
+        activeSubpageIDs.insert(id)
+    }
+
+    func leaveSubpage(_ id: UUID) {
+        activeSubpageIDs.remove(id)
     }
 
     init() {

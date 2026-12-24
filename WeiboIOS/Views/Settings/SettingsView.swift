@@ -20,6 +20,7 @@ struct SettingsView: View {
     @State private var showLogoutConfirm = false
     @State private var pendingDeleteAccount: SavedAccount?
     @State private var cacheBytes: Int64 = 0
+    @State private var subpageId = UUID()
 
     var body: some View {
         @Bindable var theme = theme
@@ -28,6 +29,7 @@ struct SettingsView: View {
             // Original clean settings header with back button
             HStack {
                 Button {
+                    coordinator.leaveSubpage(subpageId)
                     dismiss()
                 } label: {
                     Image(systemName: "chevron.left")
@@ -97,11 +99,11 @@ struct SettingsView: View {
         .background(AppPalette.background(colorScheme).ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
-            coordinator.activeSubpageDepth += 1
+            coordinator.enterSubpage(subpageId)
             refreshCacheSize()
         }
         .onDisappear {
-            coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1)
+            coordinator.leaveSubpage(subpageId)
         }
         .alert("退出当前账号", isPresented: $showLogoutConfirm) {
             Button("取消", role: .cancel) {}
@@ -303,14 +305,12 @@ struct SettingsView: View {
 
     private var bottomBarGlassCard: some View {
         @Bindable var theme = theme
-        let frostPct = Int((theme.bottomBarFrostAmount * 100).rounded())
-        let glassPct = Int((theme.bottomBarGlassAmount * 100).rounded())
 
         return settingsCard {
             expandableHeader(
                 title: "底栏 Liquid Glass",
                 subtitle: "展开调整底栏磨砂和玻璃效果",
-                trailingText: "\(frostPct)% / \(glassPct)%",
+                trailingText: nil,
                 expanded: $glassExpanded
             )
 

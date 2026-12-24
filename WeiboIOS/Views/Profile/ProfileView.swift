@@ -33,6 +33,7 @@ struct ProfileView: View {
     @State private var posts: [FeedItem] = []
     @State private var postsPage: Int = 1
     @State private var photos: [FeedImage] = []
+    @State private var subpageId = UUID()
     @State private var likedPosts: [FeedItem] = []
     @State private var isLoading = false
     @State private var isLoadingMore = false
@@ -97,10 +98,10 @@ struct ProfileView: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
-            if !isCurrentUser { coordinator.activeSubpageDepth += 1 }
+            if !isCurrentUser { coordinator.enterSubpage(subpageId) }
         }
         .onDisappear {
-            if !isCurrentUser { coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1) }
+            if !isCurrentUser { coordinator.leaveSubpage(subpageId) }
         }
         .navigationDestination(isPresented: $showSettings) {
             SettingsView()
@@ -591,6 +592,7 @@ private struct FollowFansListView: View {
     @State private var users: [SearchUserItem] = []
     @State private var isLoading = false
     @State private var selectedUid: String?
+    @State private var subpageId = UUID()
 
     init(uid: String, initialFollowers: Bool, screenName: String) {
         self.uid = uid
@@ -670,8 +672,8 @@ private struct FollowFansListView: View {
             .background(AppPalette.background(colorScheme))
         }
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { coordinator.activeSubpageDepth += 1 }
-        .onDisappear { coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1) }
+        .onAppear { coordinator.enterSubpage(subpageId) }
+        .onDisappear { coordinator.leaveSubpage(subpageId) }
         .navigationDestination(item: $selectedUid) { target in
             ProfileView(uid: target)
         }

@@ -58,46 +58,55 @@ struct ContentView: View {
                 .zIndex(40)
             }
 
-            // Floating iOS Liquid Frosted Bottom Capsule Bar
-            if coordinator.shouldShowBottomBar {
-                LiquidTabBar(
-                    selectedTab: $coordinator.selectedTab,
-                    visibleTabs: theme.visibleTabs,
-                    timelineLabel: coordinator.timelineSelection.label,
-                    isMenuExpanded: coordinator.timelineMenuExpanded,
-                    onTapTab: { tab in
-                        if coordinator.timelineMenuExpanded {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                coordinator.timelineMenuExpanded = false
-                            }
-                        }
-                        if tab == .home && coordinator.selectedTab == .home {
-                            coordinator.homeScrollToTopTrigger += 1
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                coordinator.selectedTab = tab
-                            }
-                        }
-                    },
-                    onLongPressHome: {
-                        guard accountStore.isLoggedIn else { return }
-                        if coordinator.selectedTab != .home {
-                            coordinator.selectedTab = .home
-                        }
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
-                            coordinator.timelineMenuExpanded.toggle()
-                        }
-                        Task {
-                            await coordinator.refreshGroupsIfNeeded(
-                                client: holder.client,
-                                uid: accountStore.activeUid
-                            )
+            // Floating iOS Liquid Frosted Bottom Capsule Bar (kept mounted so backdrop blur animates smoothly without flashing)
+            let showBottomBar = coordinator.shouldShowBottomBar
+            LiquidTabBar(
+                selectedTab: $coordinator.selectedTab,
+                visibleTabs: theme.visibleTabs,
+                timelineLabel: coordinator.timelineSelection.label,
+                isMenuExpanded: coordinator.timelineMenuExpanded,
+                onTapTab: { tab in
+                    if coordinator.timelineMenuExpanded {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            coordinator.timelineMenuExpanded = false
                         }
                     }
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .zIndex(30)
-            }
+                    if tab == .home && coordinator.selectedTab == .home {
+                        coordinator.homeScrollToTopTrigger += 1
+                    } else {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            coordinator.selectedTab = tab
+                        }
+                    }
+                },
+                onLongPressHome: {
+                    guard accountStore.isLoggedIn else { return }
+                    if coordinator.selectedTab != .home {
+                        coordinator.selectedTab = .home
+                    }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                        coordinator.timelineMenuExpanded.toggle()
+                    }
+                    Task {
+                        await coordinator.refreshGroupsIfNeeded(
+                            client: holder.client,
+                            uid: accountStore.activeUid
+                        )
+                    }
+                }
+            )
+            .offset(y: showBottomBar ? 0 : 130)
+            .scaleEffect(showBottomBar ? 1.0 : 0.95, anchor: .bottom)
+            .opacity(showBottomBar ? 1.0 : 0.0)
+            .allowsHitTesting(showBottomBar)
+            .accessibilityHidden(!showBottomBar)
+            .animation(
+                showBottomBar
+                    ? .spring(response: 0.38, dampingFraction: 0.84)
+                    : .easeOut(duration: 0.22),
+                value: showBottomBar
+            )
+            .zIndex(30)
 
             // Top floating hint capsule (matches original OpaqueHintCapsule)
             if let message = coordinator.toastMessage {
