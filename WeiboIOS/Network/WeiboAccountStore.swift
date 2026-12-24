@@ -67,13 +67,18 @@ final class WeiboAccountStore {
         return nil
     }
 
-    static func buildCookieHeader(from cookies: [HTTPCookie]) -> String {
+    static func buildCookieHeader(from cookies: [HTTPCookie], forHost targetHost: String = "weibo.com") -> String {
+        let lowerHost = targetHost.lowercased()
+        let preferCn = lowerHost.contains("weibo.cn")
         var latest: [String: String] = [:]
-        // Prefer .weibo.com cookies over .weibo.cn if duplicated
+
+        // Put fallback domain first, then target domain last so target domain wins on duplicate keys like SUB / XSRF-TOKEN
         let sorted = cookies.sorted { lhs, rhs in
-            let lCom = lhs.domain.lowercased().contains("weibo.com") ? 1 : 0
-            let rCom = rhs.domain.lowercased().contains("weibo.com") ? 1 : 0
-            return lCom < rCom
+            let lDom = lhs.domain.lowercased()
+            let rDom = rhs.domain.lowercased()
+            let lScore = preferCn ? (lDom.contains("weibo.cn") ? 1 : 0) : (lDom.contains("weibo.com") ? 1 : 0)
+            let rScore = preferCn ? (rDom.contains("weibo.cn") ? 1 : 0) : (rDom.contains("weibo.com") ? 1 : 0)
+            return lScore < rScore
         }
         for cookie in sorted {
             let domain = cookie.domain.lowercased()

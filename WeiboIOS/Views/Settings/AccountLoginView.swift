@@ -151,6 +151,9 @@ struct AccountLoginView: View {
 
     @State private var webCommand = LoginWebCommand()
     @State private var crossDomainTriggered = false
+    @State private var lastAutoTriedCookieSignature: String = ""
+    @State private var pageFinishRetryUsed = false
+    @State private var loginCompleted = false
 
     var body: some View {
         ZStack {
@@ -183,9 +186,12 @@ struct AccountLoginView: View {
                         onProgress: { loadProgress = $0 },
                         onCanGoBack: { canGoBack = $0 },
                         onError: { msg in pageError = msg },
-                        onPageFinished: { _ in
+                        onPageFinished: { url in
                             pageError = nil
-                            Task { await checkCookiesAndFinalize(manual: false) }
+                            let host = url?.host?.lowercased() ?? ""
+                            let allowPageRetry = !pageFinishRetryUsed && (host.contains("weibo.com") || host.contains("m.weibo.cn"))
+                            if allowPageRetry { pageFinishRetryUsed = true }
+                            Task { await checkCookiesAndFinalize(manual: false, forceRetry: allowPageRetry) }
                         }
                     )
                     .opacity(pageError == nil ? 1 : 0)
@@ -320,13 +326,16 @@ struct AccountLoginView: View {
     }
 
     private func pollLoginCookies() async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(650))
-            if Task.isCancelled || isVerifying { continue }
+        while !Task.isCancelled && !loginCompleted {
+            try? await Task.sleep(for: .milliseconds(700))
+            if Task.isCancelled || loginCompleted || isVerifying { continue }
             let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
             if WeiboAccountStore.hasWeiboComSubCookie(in: cookies) {
-                await checkCookiesAndFinalize(manual: false)
-                if accountStore.isLoggedIn { break }
+                let sig = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "weibo.com")
+                if sig != lastAutoTriedCookieSignature {
+                    await checkCookiesAndFinalize(manual: false)
+                    if loginCompleted { break }
+                }
             } else if !crossDomainTriggered && WeiboAccountStore.hasAnyWeiboSessionCookie(in: cookies) {
                 crossDomainTriggered = true
                 isSyncingCrossDomain = true
@@ -335,12 +344,13 @@ struct AccountLoginView: View {
         }
     }
 
-    private func checkCookiesAndFinalize(manual: Bool) async {
-        guard !isVerifying else { return }
+    private func checkCookiesAndFinalize(manual: Bool, forceRetry: Bool = false) async {
+        guard !isVerifying, !loginCompleted else { return }
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        let header = WeiboAccountStore.buildCookieHeader(from: cookies)
+        let desktopHeader = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "weibo.com")
+        let mobileHeader = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "m.weibo.cn")
 
-        guard WeiboAccountStore.hasAuthenticatedCookie(header) else {
+        guard WeiboAccountStore.hasAuthenticatedCookie(desktopHeader) else {
             if manual {
                 if WeiboAccountStore.hasAnyWeiboSessionCookie(in: cookies) && !crossDomainTriggered {
                     crossDomainTriggered = true
@@ -354,24 +364,37 @@ struct AccountLoginView: View {
             return
         }
 
+        if !manual && !forceRetry && desktopHeader == lastAutoTriedCookieSignature {
+            return
+        }
+        lastAutoTriedCookieSignature = desktopHeader
+
         isVerifying = true
         statusBanner = nil
         do {
-            let info = try await holder.client.fetchCurrentUserConfig(cookie: header)
+            let pageFallback = await webCommand.readLoadedUserConfig()
+            let info = try await holder.client.fetchCurrentUserConfig(
+                cookie: desktopHeader,
+                mweiboCookie: mobileHeader,
+                webPageFallback: pageFallback
+            )
             holder.client.resetSessionCache()
             await accountStore.upsertAccount(
                 uid: info.uid,
                 screenName: info.screenName,
                 avatarUrl: info.avatarUrl,
-                cookieHeader: header
+                cookieHeader: desktopHeader
             )
+            loginCompleted = true
             coordinator.resetForAccountChange(uid: info.uid)
             coordinator.showToast("已登录 \(info.screenName)", allowWhenSignedOut: true)
             onLoginSuccess?()
             dismiss()
         } catch {
             if manual {
-                statusBanner = UserFriendlyMessages.sanitizeError(error, fallback: "登录校验未通过，请重试")
+                statusBanner = UserFriendlyMessages.sanitizeError(error, fallback: "登录校验未通过，请稍后重试")
+            } else {
+                statusBanner = "已完成网页登录，若未自动返回请点击右上角「完成」"
             }
         }
         isVerifying = false
@@ -407,6 +430,47 @@ private final class LoginWebCommand {
 
     func goBack() {
         webView?.goBack()
+    }
+
+    /// Reads logged-in user info directly from the loaded weibo.com / m.weibo.cn page context as fallback.
+    func readLoadedUserConfig() async -> (uid: String, screenName: String, avatarUrl: String?)? {
+        guard let webView else { return nil }
+        let js = """
+        (function(){
+          try {
+            var c = window.$CONFIG || window.config || {};
+            var u = c.user || (window.$render_data && window.$render_data.user) || {};
+            var uid = String(c.uid || u.idstr || u.id || '');
+            if (!uid || uid === '0' || uid === 'undefined' || uid === 'null') {
+              var m = document.cookie.match(/(?:^|;\\s*)SUBP=([^;]+)/);
+              var htmlMatch = document.documentElement && document.documentElement.innerHTML.match(/"uid"\\s*:\\s*"?(\\d{5,15})"?/);
+              if (htmlMatch) uid = htmlMatch[1];
+            }
+            var name = String(u.screen_name || c.nick || '');
+            var avatar = String(u.avatar_large || u.avatar_hd || u.profile_image_url || '');
+            return JSON.stringify({uid: uid || '', screen_name: name || '', avatar: avatar || ''});
+          } catch(e) { return ''; }
+        })();
+        """
+        guard let raw = try? await webView.evaluateJavaScript(js) as? String,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let uid = obj["uid"] as? String,
+              !uid.isEmpty, uid != "0", uid != "undefined", uid != "null" else {
+            return nil
+        }
+        let rawName = (obj["screen_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawAvatar = (obj["avatar"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedAvatar: String? = {
+            if rawAvatar.isEmpty || rawAvatar == "undefined" || rawAvatar == "null" { return nil }
+            if rawAvatar.hasPrefix("//") { return "https:" + rawAvatar }
+            return rawAvatar
+        }()
+        return (
+            uid: uid,
+            screenName: (rawName.isEmpty || rawName == "undefined" || rawName == "null") ? "微博用户" : rawName,
+            avatarUrl: normalizedAvatar
+        )
     }
 }
 

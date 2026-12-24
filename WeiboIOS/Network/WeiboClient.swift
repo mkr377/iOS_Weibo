@@ -147,11 +147,61 @@ final class WeiboClient {
 
     // MARK: - Auth & Groups
 
-    func fetchCurrentUserConfig(cookie: String? = nil) async throws -> (uid: String, screenName: String, avatarUrl: String?) {
-        let raw = try await fetchJson(path: WeiboEndpoints.config, overrideCookie: cookie)
-        guard let info = WeiboJsonParser.parseCurrentUserConfig(raw) else {
+    func fetchCurrentUserConfig(
+        cookie: String? = nil,
+        mweiboCookie: String? = nil,
+        webPageFallback: (uid: String, screenName: String, avatarUrl: String?)? = nil
+    ) async throws -> (uid: String, screenName: String, avatarUrl: String?) {
+        var resolved: (uid: String, screenName: String, avatarUrl: String?)? = nil
+
+        // 1. Try desktop weibo.com/ajax/config
+        if let raw = try? await fetchJson(path: WeiboEndpoints.config, overrideCookie: cookie),
+           let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
+            resolved = info
+        }
+
+        // 2. Fallback to m.weibo.cn/api/config (exact same fallback as original Android WeiboWebSession)
+        if resolved == nil {
+            let mobileCookie = mweiboCookie ?? cookie ?? (try? requireCookie())
+            if let mobileCookie,
+               WeiboAccountStore.hasAuthenticatedCookie(mobileCookie),
+               let url = URL(string: "https://m.weibo.cn/api/config") {
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                applyHeaders(to: &req, cookie: mobileCookie, referer: "https://m.weibo.cn/", origin: "https://m.weibo.cn")
+                if let raw = try? await perform(req),
+                   let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
+                    resolved = info
+                }
+            }
+        }
+
+        // 3. Fallback to window.$CONFIG extracted directly from the already-loaded weibo.com web page
+        if resolved == nil, let fb = webPageFallback, !fb.uid.isEmpty, fb.uid != "0" {
+            resolved = fb
+        }
+
+        guard var info = resolved else {
             throw WeiboClientError.serverError("未能读取当前账号信息，请确认已完成登录")
         }
+
+        // 4. Enrich screenName & avatar via /ajax/profile/info when config only returned uid
+        if info.screenName == "微博用户" || info.avatarUrl == nil {
+            if let profileRaw = try? await fetchJson(
+                path: WeiboEndpoints.profileInfo,
+                params: ["uid": info.uid],
+                referer: "https://weibo.com/u/\(info.uid)",
+                overrideCookie: cookie
+            ),
+            let profile = WeiboJsonParser.parseUserProfile(profileRaw) {
+                info = (
+                    uid: info.uid,
+                    screenName: profile.screenName.isEmpty ? info.screenName : profile.screenName,
+                    avatarUrl: profile.avatarUrl ?? info.avatarUrl
+                )
+            }
+        }
+
         return info
     }
 
