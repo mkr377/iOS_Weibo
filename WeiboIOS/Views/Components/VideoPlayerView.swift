@@ -31,7 +31,7 @@ struct VideoPlayerSheetView: View {
             } else {
                 VStack(spacing: 12) {
                     ProgressView().tint(.white)
-                    Text("正在准备视频…")
+                    Text("正在准备播放…")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.8))
                 }
@@ -44,16 +44,16 @@ struct VideoPlayerSheetView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(10)
-                            .background(.ultraThinMaterial.opacity(0.6), in: Circle())
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
                     }
 
                     Spacer()
 
                     if isBoosting {
-                        Text("2.0x 播放中")
+                        Text("2.0x 快进播放中")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -79,11 +79,11 @@ struct VideoPlayerSheetView: View {
                         }
                     } label: {
                         Text(formatRate(playbackRate))
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial.opacity(0.6), in: Capsule())
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
                     }
                 }
                 .padding(.horizontal, 16)
@@ -96,7 +96,10 @@ struct VideoPlayerSheetView: View {
             configureAudioSession()
             guard let rawUrl = media.resolvedPlaybackUrl, let url = URL(string: rawUrl) else { return }
             let asset = AVURLAsset(url: url, options: [
-                "AVURLAssetHTTPHeaderFieldsKey": ["Referer": "https://weibo.com/"]
+                "AVURLAssetHTTPHeaderFieldsKey": [
+                    "Referer": "https://weibo.com/",
+                    "User-Agent": WeiboClient.desktopUserAgent
+                ]
             ])
             let item = AVPlayerItem(asset: asset)
             let p = AVPlayer(playerItem: item)

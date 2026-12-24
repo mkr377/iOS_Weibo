@@ -1,46 +1,171 @@
 import SwiftUI
 
 struct ContentView: View {
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboAccountStore.self) private var accountStore
+    @Environment(WeiboClientHolder.self) private var holder
     @Environment(ThemeSettings.self) private var theme
-
-    @State private var selectedTab: MainTab = .home
-    @State private var selectedKind: TimelineKind = .following
-    @State private var showCompose = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        @Bindable var coordinator = coordinator
+
         ZStack(alignment: .bottom) {
-            Group {
-                switch selectedTab {
-                case .home:
-                    HomeTimelineView(selectedKind: $selectedKind)
-                case .messages:
+            // Keep top-level tab states alive so switching tabs preserves scroll position
+            ZStack {
+                HomeTimelineView()
+                    .opacity(coordinator.selectedTab == .home ? 1 : 0)
+                    .allowsHitTesting(coordinator.selectedTab == .home)
+
+                if theme.showMessagesTab {
                     MessagesWebView()
-                case .search:
-                    SearchView()
-                case .compose:
-                    HomeTimelineView(selectedKind: $selectedKind)
-                case .mine:
-                    NavigationStack {
-                        if let uid = accountStore.activeUid ?? accountStore.activeAccount?.uid, !uid.isEmpty {
-                            ProfileView(uid: uid, isCurrentUser: true)
-                        } else {
-                            SettingsView()
-                        }
-                    }
+                        .opacity(coordinator.selectedTab == .messages ? 1 : 0)
+                        .allowsHitTesting(coordinator.selectedTab == .messages)
                 }
+
+                SearchView()
+                    .opacity(coordinator.selectedTab == .search ? 1 : 0)
+                    .allowsHitTesting(coordinator.selectedTab == .search)
+
+                if theme.showComposeTab {
+                    ComposeView(mode: .status, isEmbeddedTab: true)
+                        .opacity(coordinator.selectedTab == .compose ? 1 : 0)
+                        .allowsHitTesting(coordinator.selectedTab == .compose)
+                }
+
+                MineTabContainer()
+                    .opacity(coordinator.selectedTab == .mine ? 1 : 0)
+                    .allowsHitTesting(coordinator.selectedTab == .mine)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            LiquidTabBar(
-                selectedTab: $selectedTab,
-                selectedKind: $selectedKind,
-                onCompose: { showCompose = true }
-            )
+            // Long-press Home timeline & custom groups frosted menu
+            if coordinator.timelineMenuExpanded {
+                TimelineMenuOverlay(
+                    selection: coordinator.timelineSelection,
+                    customGroups: coordinator.customGroups,
+                    onSelect: { selection in
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                            coordinator.selectTimeline(selection)
+                        }
+                    },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            coordinator.timelineMenuExpanded = false
+                        }
+                    }
+                )
+                .zIndex(40)
+            }
+
+            // Floating iOS Liquid Frosted Bottom Capsule Bar
+            if coordinator.shouldShowBottomBar {
+                LiquidTabBar(
+                    selectedTab: $coordinator.selectedTab,
+                    visibleTabs: theme.visibleTabs,
+                    timelineLabel: coordinator.timelineSelection.label,
+                    isMenuExpanded: coordinator.timelineMenuExpanded,
+                    onTapTab: { tab in
+                        if coordinator.timelineMenuExpanded {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                coordinator.timelineMenuExpanded = false
+                            }
+                        }
+                        if tab == .home && coordinator.selectedTab == .home {
+                            coordinator.homeScrollToTopTrigger += 1
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                coordinator.selectedTab = tab
+                            }
+                        }
+                    },
+                    onLongPressHome: {
+                        guard accountStore.isLoggedIn else { return }
+                        if coordinator.selectedTab != .home {
+                            coordinator.selectedTab = .home
+                        }
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                            coordinator.timelineMenuExpanded.toggle()
+                        }
+                        Task {
+                            await coordinator.refreshGroupsIfNeeded(
+                                client: holder.client,
+                                uid: accountStore.activeUid
+                            )
+                        }
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(30)
+            }
+
+            // Top floating hint capsule (matches original OpaqueHintCapsule)
+            if let message = coordinator.toastMessage {
+                VStack {
+                    FloatingHintCapsule(message: message)
+                        .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(60)
+            }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .sheet(isPresented: $showCompose) {
-            ComposeView(mode: .status)
+        .fullScreenCover(isPresented: $coordinator.showLoginSheet) {
+            AccountLoginView(addingSecondaryAccount: coordinator.addingSecondaryAccount) {
+                coordinator.homeRefreshTrigger += 1
+            }
+        }
+        .task(id: accountStore.sessionEpoch) {
+            if let cookie = accountStore.activeAccount?.cookieHeader, accountStore.isLoggedIn {
+                await accountStore.syncCookieHeaderToWKWebView(cookie)
+            }
+        }
+    }
+}
+
+private struct MineTabContainer: View {
+    @Environment(AppCoordinator.self) private var coordinator
+    @Environment(WeiboAccountStore.self) private var accountStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var showSettings = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let uid = accountStore.activeUid, accountStore.isLoggedIn {
+                    ProfileView(uid: uid, isCurrentUser: true)
+                } else {
+                    ZStack(alignment: .topTrailing) {
+                        BrandLoginPrompt(
+                            title: "登录查看个人主页",
+                            subtitle: "登录后可查看你的微博、相册、视频、赞过与多账号管理"
+                        ) {
+                            coordinator.openLogin(addingSecondary: false)
+                        }
+
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(AppPalette.primaryText(colorScheme))
+                                .frame(width: 40, height: 40)
+                                .background(AppPalette.surface(colorScheme).opacity(0.9), in: Circle())
+                                .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 12)
+                        .padding(.trailing, 16)
+                    }
+                    .toolbar(.hidden, for: .navigationBar)
+                    .navigationDestination(isPresented: $showSettings) {
+                        SettingsView()
+                    }
+                }
+            }
         }
     }
 }

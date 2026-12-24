@@ -4,85 +4,115 @@ struct ProfileView: View {
     let uid: String
     var isCurrentUser: Bool = false
 
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboClientHolder.self) private var holder
     @Environment(WeiboAccountStore.self) private var accountStore
     @Environment(ThemeSettings.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
-    enum ProfileTab: String, CaseIterable, Identifiable {
-        case posts = "微博"
-        case photos = "相册"
-        case videos = "视频"
-        case likes = "赞过"
-        var id: String { rawValue }
+    enum ProfileTab: Int, CaseIterable, Identifiable {
+        case posts = 0
+        case photos = 1
+        case videos = 2
+        case likes = 3
+
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .posts: return "微博"
+            case .photos: return "相册"
+            case .videos: return "视频"
+            case .likes: return "赞过"
+            }
+        }
     }
 
     @State private var profile: UserProfile?
     @State private var selectedTab: ProfileTab = .posts
     @State private var posts: [FeedItem] = []
+    @State private var postsPage: Int = 1
     @State private var photos: [FeedImage] = []
     @State private var likedPosts: [FeedItem] = []
     @State private var isLoading = false
+    @State private var isLoadingMore = false
+    @State private var followLoading = false
+
+    @State private var searchExpanded = false
+    @State private var userSearchQuery = ""
+    @State private var userSearchResults: [FeedItem] = []
+    @State private var isSearchingUserPosts = false
 
     @State private var detailItem: FeedItem?
+    @State private var nestedProfileUid: String?
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @State private var showSettings = false
+    @State private var relationListMode: RelationListMode?
 
     private var videoPosts: [FeedItem] {
         posts.filter { $0.media != nil }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                headerView
+        ZStack {
+            AppPalette.background(colorScheme).ignoresSafeArea()
 
-                Picker("内容", selection: $selectedTab) {
-                    ForEach(ProfileTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+            ScrollView {
+                VStack(spacing: 0) {
+                    profileCoverAndHeader
+
+                    // Original underline tabs + inline user-post search icon
+                    profileTabsBar
+
+                    Divider().overlay(AppPalette.divider(colorScheme).opacity(0.4))
+
+                    if searchExpanded && !userSearchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                        if isSearchingUserPosts {
+                            ProgressView()
+                                .tint(theme.accentColor)
+                                .padding(.top, 44)
+                        } else {
+                            postsList(userSearchResults, emptyText: "未找到匹配的微博")
+                        }
+                    } else {
+                        switch selectedTab {
+                        case .posts:
+                            postsList(posts, emptyText: "暂无微博")
+                        case .photos:
+                            photosGrid
+                        case .videos:
+                            postsList(videoPosts, emptyText: "暂无视频")
+                        case .likes:
+                            postsList(likedPosts, emptyText: "暂无公开赞过的微博")
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color(.systemBackground))
-
-                Divider()
-
-                switch selectedTab {
-                case .posts:
-                    postsList(posts)
-                case .photos:
-                    photosGrid
-                case .videos:
-                    postsList(videoPosts)
-                case .likes:
-                    postsList(likedPosts)
-                }
+                .padding(.bottom, isCurrentUser ? 92 : 36)
             }
-            .padding(.bottom, 84)
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle(profile?.screenName ?? (isCurrentUser ? "我的" : "用户主页"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if isCurrentUser {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                }
+            .ignoresSafeArea(edges: .top)
+            .refreshable {
+                await loadProfile(force: true)
             }
         }
-        .sheet(isPresented: $showSettings) {
-            NavigationStack {
-                SettingsView()
-            }
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            if !isCurrentUser { coordinator.activeSubpageDepth += 1 }
+        }
+        .onDisappear {
+            if !isCurrentUser { coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1) }
+        }
+        .navigationDestination(isPresented: $showSettings) {
+            SettingsView()
         }
         .navigationDestination(item: $detailItem) { item in
             StatusDetailView(initialItem: item)
+        }
+        .navigationDestination(item: $nestedProfileUid) { targetUid in
+            ProfileView(uid: targetUid)
+        }
+        .navigationDestination(item: $relationListMode) { mode in
+            FollowFansListView(uid: uid, initialFollowers: mode == .followers, screenName: profile?.screenName ?? "用户")
         }
         .fullScreenCover(item: $gallerySelection) { sel in
             ImageGalleryView(images: sel.images, initialIndex: sel.index)
@@ -93,88 +123,325 @@ struct ProfileView: View {
         .onChange(of: selectedTab) { _, tab in
             Task { await loadTabIfNeeded(tab) }
         }
-        .refreshable {
-            await loadProfile()
-        }
-        .task(id: uid) {
-            await loadProfile()
+        .task(id: "\(uid)-\(accountStore.sessionEpoch)") {
+            await loadProfile(force: false)
         }
     }
 
-    private var headerView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
-                AvatarView(urlString: profile?.avatarUrl ?? accountStore.activeAccount?.avatarUrl, size: 68)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(profile?.screenName ?? accountStore.activeAccount?.screenName ?? "微博用户")
-                        .font(.title3.weight(.bold))
-                    if let reason = profile?.verifiedReason, !reason.isEmpty {
-                        Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(theme.accentColor)
-                            .lineLimit(1)
+    // MARK: - Original Cover Banner + 1/3 Overlapping Avatar Header
+
+    private var profileCoverAndHeader: some View {
+        let avatarSize: CGFloat = 80
+        let coverHeight: CGFloat = 186
+        let avatarOverlap: CGFloat = avatarSize / 3.0
+
+        return ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                // Cover Banner
+                ZStack(alignment: .top) {
+                    LinearGradient(
+                        colors: [
+                            theme.accentColor.opacity(0.26),
+                            AppPalette.surface(colorScheme).opacity(0.5),
+                            AppPalette.surfaceContainer(colorScheme)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+
+                    if let cover = profile?.coverUrl, !cover.isEmpty {
+                        WeiboRemoteImage(urlString: cover, contentMode: .fill)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: coverHeight)
+                            .clipped()
+                            .onTapGesture {
+                                gallerySelection = GallerySelection(
+                                    images: [FeedImage(id: "cover", thumbnailUrl: cover, largeUrl: cover, livePhotoVideoUrl: nil, width: nil, height: nil, type: nil)],
+                                    index: 0
+                                )
+                            }
                     }
-                    if let ip = profile?.ipLocation, !ip.isEmpty {
-                        Text("IP 属地：\(ip)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+
+                    // Subtle top scrim for floating icon buttons
+                    LinearGradient(
+                        colors: [.black.opacity(0.32), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 92)
+                    .allowsHitTesting(false)
+
+                    // Floating Top Controls (Back on visited profile, Settings gear on Mine)
+                    HStack {
+                        if !isCurrentUser {
+                            Button {
+                                dismiss()
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(.black.opacity(0.32), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        if isCurrentUser {
+                            Button {
+                                showSettings = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(.black.opacity(0.32), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 54)
+                }
+                .frame(height: coverHeight)
+                .clipped()
+
+                // White Info Card below cover
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top, spacing: 14) {
+                        // Left column under avatar: verified reason + IP location
+                        VStack(spacing: 3) {
+                            Spacer().frame(height: avatarSize - avatarOverlap + 4)
+
+                            if let reason = profile?.verifiedReason, !reason.isEmpty {
+                                Text(reason)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                            }
+                            if let ip = profile?.ipLocation, !ip.isEmpty {
+                                Text("IP属地：\(ip)")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: avatarSize)
+
+                        // Right column: Screen name + Bio
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(profile?.screenName ?? accountStore.activeAccount?.screenName ?? "微博用户")
+                                .font(.system(size: 21, weight: .semibold))
+                                .foregroundStyle(AppPalette.primaryText(colorScheme))
+                                .lineLimit(2)
+
+                            if let desc = profile?.description, !desc.isEmpty {
+                                Text(desc)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.top, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    // Inline Stats Row (粉丝 / 关注 / 微博) + Follow Capsule Button
+                    HStack(spacing: 12) {
+                        HStack(spacing: 16) {
+                            inlineStat(value: profile?.followersCount ?? "--", label: "粉丝") {
+                                relationListMode = .followers
+                            }
+                            inlineStat(value: profile?.followingCount ?? "--", label: "关注") {
+                                relationListMode = .following
+                            }
+                            inlineStat(value: profile?.statusesCount ?? "--", label: "微博", onTap: nil)
+                        }
+
+                        Spacer()
+
+                        if !isCurrentUser, let profile {
+                            Button {
+                                Task { await toggleFollow(profile) }
+                            } label: {
+                                let label: String = {
+                                    if profile.specialFollowing { return "特别关注" }
+                                    if profile.following && profile.followMe { return "互相关注" }
+                                    return profile.following ? "已关注" : "关注"
+                                }()
+                                Text(followLoading ? "…" : label)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(profile.following ? AppPalette.primaryText(colorScheme) : theme.currentSwatch.readableForeground)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        profile.following ? AppPalette.surfaceContainer(colorScheme) : theme.accentColor,
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(followLoading)
+                        }
                     }
                 }
-                Spacer()
-                if !isCurrentUser, let profile {
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+                .background(AppPalette.surface(colorScheme))
+            }
+
+            // Overlapping Verified Avatar (1/3 above card, 2/3 inside)
+            let avatarUrl = profile?.avatarUrl ?? (isCurrentUser ? accountStore.activeAccount?.avatarUrl : nil)
+            WeiboAvatarView(
+                urlString: avatarUrl,
+                size: avatarSize,
+                verification: profile?.verification,
+                borderWidth: 2.5,
+                borderColor: AppPalette.surface(colorScheme)
+            )
+            .padding(.leading, 16)
+            .offset(y: coverHeight - avatarOverlap)
+            .onTapGesture {
+                if let avatarUrl, !avatarUrl.isEmpty {
+                    gallerySelection = GallerySelection(
+                        images: [FeedImage(id: "avatar", thumbnailUrl: avatarUrl, largeUrl: avatarUrl, livePhotoVideoUrl: nil, width: nil, height: nil, type: nil)],
+                        index: 0
+                    )
+                }
+            }
+        }
+    }
+
+    private func inlineStat(value: String, label: String, onTap: (() -> Void)?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(value)
+                .font(.system(size: 17, weight: .semibold).monospacedDigit())
+                .foregroundStyle(AppPalette.primaryText(colorScheme))
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(AppPalette.secondaryText(colorScheme))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { onTap?() }
+    }
+
+    // MARK: - Original Underline Tabs + User Post Search
+
+    private var profileTabsBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 22) {
+                ForEach(ProfileTab.allCases) { tab in
+                    let isSelected = selectedTab == tab
                     Button {
-                        Task { await toggleFollow(profile) }
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            selectedTab = tab
+                            searchExpanded = false
+                        }
                     } label: {
-                        Text(profile.following ? "已关注" : "关注")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(profile.following ? Color.primary : Color.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 7)
-                            .background(profile.following ? Color(.secondarySystemBackground) : theme.accentColor, in: Capsule())
+                        VStack(spacing: 5) {
+                            Text(tab.label)
+                                .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? theme.accentColor : AppPalette.secondaryText(colorScheme))
+                            Capsule()
+                                .fill(isSelected ? theme.accentColor : .clear)
+                                .frame(width: 22, height: 3)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        searchExpanded.toggle()
+                        if !searchExpanded {
+                            userSearchQuery = ""
+                            userSearchResults = []
+                        }
+                    }
+                } label: {
+                    Image(systemName: searchExpanded ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+            .background(AppPalette.surface(colorScheme))
+
+            if searchExpanded {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    TextField(isCurrentUser ? "搜索我的微博" : "搜索TA的微博", text: $userSearchQuery)
+                        .font(.system(size: 14))
+                        .submitLabel(.search)
+                        .onSubmit {
+                            Task { await performUserSearch() }
+                        }
+                    if !userSearchQuery.isEmpty {
+                        Button("搜索") {
+                            Task { await performUserSearch() }
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(theme.accentColor)
                     }
                 }
-            }
-
-            if let desc = profile?.description, !desc.isEmpty {
-                Text(desc)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 24) {
-                statItem(label: "微博", value: profile?.statusesCount ?? "-")
-                statItem(label: "关注", value: profile?.followingCount ?? "-")
-                statItem(label: "粉丝", value: profile?.followersCount ?? "-")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(AppPalette.surfaceContainer(colorScheme), in: Capsule())
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+                .background(AppPalette.surface(colorScheme))
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.systemBackground))
     }
 
-    private func statItem(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value).font(.headline.monospacedDigit())
-            Text(label).font(.caption).foregroundStyle(.secondary)
-        }
-    }
+    // MARK: - Content Lists & Album Grid
 
     @ViewBuilder
-    private func postsList(_ list: [FeedItem]) -> some View {
+    private func postsList(_ list: [FeedItem], emptyText: String) -> some View {
         if isLoading && list.isEmpty {
-            ProgressView().padding(.top, 40)
+            ProgressView()
+                .tint(theme.accentColor)
+                .padding(.top, 44)
         } else if list.isEmpty {
-            ContentUnavailableView("暂无内容", systemImage: "doc.text")
-                .padding(.top, 30)
+            Text(emptyText)
+                .font(.system(size: 14))
+                .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                .padding(.top, 44)
         } else {
             LazyVStack(spacing: 8) {
                 ForEach(list) { item in
                     FeedCardView(
                         item: item,
+                        isCurrentUserPost: item.authorId == accountStore.activeUid,
                         onOpenDetail: { detailItem = $0 },
+                        onOpenProfile: { targetUid in
+                            if targetUid != uid { nestedProfileUid = targetUid }
+                        },
+                        onTapTopic: { coordinator.openTopicSearch($0) },
                         onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
-                        onPlayVideo: { playingMedia = $0 }
+                        onPlayVideo: { playingMedia = $0 },
+                        onLike: { target in Task { await togglePostLike(target) } }
                     )
+                    .onAppear {
+                        if selectedTab == .posts && !searchExpanded && item.id == posts.last?.id {
+                            Task { await loadMorePosts() }
+                        }
+                    }
+                }
+                if isLoadingMore {
+                    ProgressView()
+                        .tint(theme.accentColor)
+                        .padding(.vertical, 16)
                 }
             }
             .padding(.top, 8)
@@ -184,43 +451,70 @@ struct ProfileView: View {
     private var photosGrid: some View {
         Group {
             if isLoading && photos.isEmpty {
-                ProgressView().padding(.top, 40)
+                ProgressView()
+                    .tint(theme.accentColor)
+                    .padding(.top, 44)
             } else if photos.isEmpty {
-                ContentUnavailableView("暂无照片", systemImage: "photo.on.rectangle")
-                    .padding(.top, 30)
+                Text("暂无照片")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .padding(.top, 44)
             } else {
-                let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 3)
-                LazyVGrid(columns: columns, spacing: 4) {
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 3), count: 3)
+                LazyVGrid(columns: columns, spacing: 3) {
                     ForEach(Array(photos.enumerated()), id: \.offset) { idx, image in
-                        Color(.secondarySystemBackground)
+                        Color.clear
                             .aspectRatio(1, contentMode: .fit)
                             .overlay {
-                                AsyncImage(url: URL(string: image.thumbnailUrl)) { phase in
-                                    if let img = phase.image {
-                                        img.resizable().scaledToFill()
-                                    }
-                                }
+                                WeiboRemoteImage(urlString: image.thumbnailUrl, contentMode: .fill)
                             }
                             .clipped()
+                            .contentShape(Rectangle())
                             .onTapGesture {
                                 gallerySelection = GallerySelection(images: photos, index: idx)
                             }
                     }
                 }
-                .padding(4)
+                .padding(3)
             }
         }
     }
 
-    private func loadProfile() async {
+    // MARK: - Networking
+
+    private func loadProfile(force: Bool) async {
         guard !uid.isEmpty else { return }
+        if !force, profile == nil, let cached = TimelineCacheStore.shared.readProfile(uid: uid) {
+            profile = cached
+        }
         isLoading = true
+        postsPage = 1
         async let p = try? holder.client.loadUserProfile(uid: uid)
         async let t = try? holder.client.loadUserTimeline(uid: uid, page: 1)
-        profile = await p
-        posts = await t?.items ?? []
+        if let fetchedProfile = await p {
+            profile = fetchedProfile
+            TimelineCacheStore.shared.writeProfile(fetchedProfile)
+        }
+        if let timeline = await t {
+            posts = timeline.items
+        }
         isLoading = false
         await loadTabIfNeeded(selectedTab)
+    }
+
+    private func loadMorePosts() async {
+        guard !isLoadingMore, !isLoading else { return }
+        isLoadingMore = true
+        let nextPage = postsPage + 1
+        if let page = try? await holder.client.loadUserTimeline(uid: uid, page: nextPage), !page.items.isEmpty {
+            let existing = Set(posts.map(\.id))
+            let added = page.items.filter { !existing.contains($0.id) }
+            if !added.isEmpty {
+                posts.append(contentsOf: added)
+                postsPage = nextPage
+            }
+        }
+        isLoadingMore = false
     }
 
     private func loadTabIfNeeded(_ tab: ProfileTab) async {
@@ -239,13 +533,166 @@ struct ProfileView: View {
         }
     }
 
+    private func performUserSearch() async {
+        let trimmed = userSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSearchingUserPosts = true
+        userSearchResults = (try? await holder.client.searchUserPosts(uid: uid, query: trimmed, page: 1))?.items ?? []
+        isSearchingUserPosts = false
+    }
+
     private func toggleFollow(_ current: UserProfile) async {
+        followLoading = true
         let next = !current.following
         profile?.following = next
         do {
             try await holder.client.setFollow(uid: current.id, follow: next)
+            coordinator.showToast(next ? "已关注" : "已取消关注")
         } catch {
             profile?.following = !next
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "操作失败"))
         }
+        followLoading = false
+    }
+
+    private func togglePostLike(_ item: FeedItem) async {
+        guard let idx = posts.firstIndex(where: { $0.id == item.id }) else { return }
+        let next = !posts[idx].liked
+        posts[idx].liked = next
+        posts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(posts[idx].likesCount, delta: next ? 1 : -1)
+        do {
+            try await holder.client.setLike(item: item, like: next)
+        } catch {
+            posts[idx].liked = !next
+            posts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(posts[idx].likesCount, delta: next ? -1 : 1)
+        }
+    }
+}
+
+// MARK: - Follow / Fans List Subpage
+
+enum RelationListMode: Hashable {
+    case following
+    case followers
+}
+
+private struct FollowFansListView: View {
+    let uid: String
+    let initialFollowers: Bool
+    let screenName: String
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppCoordinator.self) private var coordinator
+    @Environment(WeiboClientHolder.self) private var holder
+    @Environment(ThemeSettings.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var showFollowers: Bool
+    @State private var users: [SearchUserItem] = []
+    @State private var isLoading = false
+    @State private var selectedUid: String?
+
+    init(uid: String, initialFollowers: Bool, screenName: String) {
+        self.uid = uid
+        self.initialFollowers = initialFollowers
+        self.screenName = screenName
+        _showFollowers = State(initialValue: initialFollowers)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(AppPalette.primaryText(colorScheme))
+                        .frame(width: 32, height: 34)
+                }
+                .buttonStyle(.plain)
+
+                HStack(spacing: 24) {
+                    tabBtn("关注", active: !showFollowers) { showFollowers = false }
+                    tabBtn("粉丝", active: showFollowers) { showFollowers = true }
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(AppPalette.surface(colorScheme))
+
+            Divider().overlay(AppPalette.divider(colorScheme).opacity(0.4))
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if isLoading && users.isEmpty {
+                        ProgressView()
+                            .tint(theme.accentColor)
+                            .padding(.top, 48)
+                    } else if users.isEmpty {
+                        Text("暂无用户")
+                            .font(.system(size: 14))
+                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                            .padding(.top, 48)
+                    } else {
+                        ForEach(users) { user in
+                            Button {
+                                selectedUid = user.id
+                            } label: {
+                                HStack(spacing: 12) {
+                                    WeiboAvatarView(urlString: user.avatarUrl, size: 42, verification: user.verification)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(user.screenName)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(AppPalette.primaryText(colorScheme))
+                                        if !user.description.isEmpty {
+                                            Text(user.description)
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .background(AppPalette.surface(colorScheme))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider().overlay(AppPalette.divider(colorScheme).opacity(0.35))
+                        }
+                    }
+                }
+            }
+            .background(AppPalette.background(colorScheme))
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear { coordinator.activeSubpageDepth += 1 }
+        .onDisappear { coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1) }
+        .navigationDestination(item: $selectedUid) { target in
+            ProfileView(uid: target)
+        }
+        .task(id: showFollowers) {
+            isLoading = true
+            users = (try? await holder.client.loadFriends(uid: uid, followers: showFollowers, page: 1))?.users ?? []
+            isLoading = false
+        }
+    }
+
+    private func tabBtn(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 16, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? theme.accentColor : AppPalette.secondaryText(colorScheme))
+                Capsule()
+                    .fill(active ? theme.accentColor : .clear)
+                    .frame(width: 24, height: 3)
+            }
+        }
+        .buttonStyle(.plain)
     }
 }

@@ -10,13 +10,16 @@ enum WeiboClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notLoggedIn:
-            return "未登录或登录态已失效，请在「我的 → 设置 → 账号管理」中登录"
+            return "请先登录微博账号"
         case .invalidURL:
-            return "请求地址无效"
-        case .httpError(let code, let detail):
-            return "请求失败（\(code)）：\(detail)"
+            return "请求异常，请稍后重试"
+        case .httpError(let code, _):
+            if code == 401 || code == 403 {
+                return "登录状态已失效，请重新登录"
+            }
+            return "网络请求异常，请稍后重试"
         case .htmlResponse:
-            return "登录态可能已失效，请重新登录"
+            return "登录状态已失效，请重新登录"
         case .serverError(let message):
             return message
         }
@@ -30,6 +33,7 @@ final class WeiboClient {
 
     private let accountStore: WeiboAccountStore
     private let session: URLSession
+    private var specialFollowGid: String?
 
     init(accountStore: WeiboAccountStore) {
         self.accountStore = accountStore
@@ -38,6 +42,10 @@ final class WeiboClient {
         config.timeoutIntervalForResource = 25
         config.httpShouldSetCookies = false
         self.session = URLSession(configuration: config)
+    }
+
+    func resetSessionCache() {
+        specialFollowGid = nil
     }
 
     private func requireCookie() throws -> String {
@@ -74,7 +82,7 @@ final class WeiboClient {
         }
         let body = String(data: data, encoding: .utf8) ?? ""
         guard (200...299).contains(http.statusCode) else {
-            throw WeiboClientError.httpError(http.statusCode, String(body.prefix(120)))
+            throw WeiboClientError.httpError(http.statusCode, String(body.prefix(80)))
         }
         if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
             throw WeiboClientError.htmlResponse
@@ -137,19 +145,68 @@ final class WeiboClient {
         return try await perform(request)
     }
 
-    // MARK: - Auth
+    // MARK: - Auth & Groups
 
     func fetchCurrentUserConfig(cookie: String? = nil) async throws -> (uid: String, screenName: String, avatarUrl: String?) {
         let raw = try await fetchJson(path: WeiboEndpoints.config, overrideCookie: cookie)
         guard let info = WeiboJsonParser.parseCurrentUserConfig(raw) else {
-            throw WeiboClientError.serverError("未能读取当前账号信息，请确认已完成微博登录")
+            throw WeiboClientError.serverError("未能读取当前账号信息，请确认已完成登录")
         }
         return info
     }
 
+    func loadTimelineGroups() async throws -> [TimelineGroup] {
+        do {
+            let raw = try await fetchJson(
+                path: WeiboEndpoints.allGroups,
+                params: ["is_new_segment": "1", "fetch_hot": "1"]
+            )
+            let parsed = WeiboJsonParser.parseTimelineGroups(raw)
+            if let special = parsed.specialFollowGid {
+                specialFollowGid = special
+            }
+            if !parsed.groups.isEmpty {
+                return parsed.groups
+            }
+        } catch {
+            // Fall through to profile/getGroups
+        }
+        let fallbackRaw = try await fetchJson(
+            path: WeiboEndpoints.profileGroups,
+            params: ["showBilateral": "0"]
+        )
+        let fallback = WeiboJsonParser.parseTimelineGroups(fallbackRaw)
+        if let special = fallback.specialFollowGid {
+            specialFollowGid = special
+        }
+        return fallback.groups
+    }
+
     // MARK: - Timeline
 
-    func loadTimeline(kind: TimelineKind, cursor: String? = nil) async throws -> TimelinePage {
+    func loadTimeline(selection: TimelineSelection, cursor: String? = nil) async throws -> TimelinePage {
+        switch selection {
+        case .customGroup(let group):
+            var params: [String: String] = [
+                "list_id": group.id,
+                "refresh": "4",
+                "fast_refresh": "1",
+                "count": "25",
+            ]
+            if let cursor { params["max_id"] = cursor }
+            let raw = try await fetchJson(
+                path: WeiboEndpoints.groupTimeline,
+                params: params,
+                referer: "https://weibo.com/mygroups?gid=\(group.id)"
+            )
+            return WeiboJsonParser.parseTimeline(raw)
+
+        case .builtIn(let kind):
+            return try await loadBuiltInTimeline(kind: kind, cursor: cursor)
+        }
+    }
+
+    private func loadBuiltInTimeline(kind: TimelineKind, cursor: String? = nil) async throws -> TimelinePage {
         switch kind {
         case .following:
             var params: [String: String] = [
@@ -191,6 +248,27 @@ final class WeiboClient {
             )
             return WeiboJsonParser.parseTimeline(raw)
 
+        case .specialFollowing:
+            if specialFollowGid == nil {
+                _ = try? await loadTimelineGroups()
+            }
+            guard let gid = specialFollowGid, !gid.isEmpty else {
+                throw WeiboClientError.serverError("尚未找到特别关注分组")
+            }
+            var params: [String: String] = [
+                "list_id": gid,
+                "refresh": "4",
+                "fast_refresh": "1",
+                "count": "25",
+            ]
+            if let cursor { params["max_id"] = cursor }
+            let raw = try await fetchJson(
+                path: WeiboEndpoints.groupTimeline,
+                params: params,
+                referer: "https://weibo.com/mygroups?gid=\(gid)"
+            )
+            return WeiboJsonParser.parseTimeline(raw)
+
         case .hot:
             let raw = try await fetchJson(
                 path: WeiboEndpoints.hotTimeline,
@@ -223,7 +301,7 @@ final class WeiboClient {
         }
     }
 
-    // MARK: - Detail, Long Text, Comments & Reposts
+    // MARK: - Detail, Long Text, Comments, Reposts & Like Users
 
     func loadStatusDetail(statusId: String) async throws -> FeedItem? {
         let raw = try await fetchJson(
@@ -276,6 +354,17 @@ final class WeiboClient {
             referer: "https://weibo.com/\(item.authorId)/\(item.statusId)"
         )
         return WeiboJsonParser.parseReposts(raw, page: page)
+    }
+
+    func loadLikeUsers(item: FeedItem, page: Int = 1) async throws -> LikeUsersPage {
+        let cookie = try requireCookie()
+        guard let url = URL(string: "https://m.weibo.cn/api/attitudes/show?id=\(item.id)&page=\(page)") else {
+            throw WeiboClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/detail/\(item.id)", origin: "https://m.weibo.cn")
+        let raw = try await perform(req)
+        return WeiboJsonParser.parseLikeUsers(raw, page: page)
     }
 
     // MARK: - Actions
@@ -355,28 +444,65 @@ final class WeiboClient {
         try WeiboJsonParser.assertMutationSuccess(raw, defaultError: "删除微博失败")
     }
 
-    func postStatus(content: String, visibility: WeiboPostVisibility) async throws {
-        let cookie = try requireCookie()
+    private func fetchMweiboStToken(cookie: String) async throws -> String {
         guard let configUrl = URL(string: "https://m.weibo.cn/api/config") else {
             throw WeiboClientError.invalidURL
         }
         var cfgReq = URLRequest(url: configUrl)
         applyHeaders(to: &cfgReq, cookie: cookie, referer: "https://m.weibo.cn/", origin: "https://m.weibo.cn")
         let cfgRaw = try await perform(cfgReq)
-        var stToken = ""
         if let data = cfgRaw.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let inner = json["data"] as? [String: Any],
-           let st = inner["st"] as? String {
-            stToken = st
+           let st = inner["st"] as? String, !st.isEmpty {
+            return st
         }
-        if stToken.isEmpty {
-            stToken = WeiboAccountStore.extractCookieValue(cookie, name: "XSRF-TOKEN")?.removingPercentEncoding ?? ""
+        if let xsrf = WeiboAccountStore.extractCookieValue(cookie, name: "XSRF-TOKEN")?.removingPercentEncoding,
+           !xsrf.isEmpty {
+            return xsrf
         }
-        guard !stToken.isEmpty else {
-            throw WeiboClientError.serverError("无法获取发布令牌，请稍后重试")
-        }
+        throw WeiboClientError.serverError("无法获取发布凭据，请稍后重试")
+    }
 
+    func uploadStatusImage(_ jpegData: Data) async throws -> String {
+        let cookie = try requireCookie()
+        let st = try await fetchMweiboStToken(cookie: cookie)
+        guard let url = URL(string: "https://m.weibo.cn/api/statuses/uploadPic") else {
+            throw WeiboClientError.invalidURL
+        }
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/compose/", origin: "https://m.weibo.cn")
+
+        var body = Data()
+        func append(_ string: String) {
+            if let d = string.data(using: .utf8) { body.append(d) }
+        }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"type\"\r\n\r\njson\r\n")
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"st\"\r\n\r\n\(st)\r\n")
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"pic\"; filename=\"photo.jpg\"\r\n")
+        append("Content-Type: image/jpeg\r\n\r\n")
+        body.append(jpegData)
+        append("\r\n--\(boundary)--\r\n")
+        req.httpBody = body
+
+        let raw = try await perform(req)
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let picId = json["pic_id"] as? String, !picId.isEmpty else {
+            throw WeiboClientError.serverError("图片上传失败，请稍后重试")
+        }
+        return picId
+    }
+
+    func postStatus(content: String, visibility: WeiboPostVisibility, picIds: [String] = []) async throws {
+        let cookie = try requireCookie()
+        let stToken = try await fetchMweiboStToken(cookie: cookie)
         guard let postUrl = URL(string: "https://m.weibo.cn/api/statuses/update") else {
             throw WeiboClientError.invalidURL
         }
@@ -384,11 +510,15 @@ final class WeiboClient {
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/compose/", origin: "https://m.weibo.cn")
-        let params: [String: String] = [
-            "content": content.trimmingCharacters(in: .whitespacesAndNewlines),
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        var params: [String: String] = [
+            "content": trimmed.isEmpty && !picIds.isEmpty ? "分享图片" : trimmed,
             "visible": String(visibility.rawValue),
             "st": stToken,
         ]
+        if !picIds.isEmpty {
+            params["picId"] = picIds.joined(separator: ",")
+        }
         let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "+&="))
         let body = params.map { k, v in
             "\(k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k)=\(v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v)"
@@ -406,8 +536,34 @@ final class WeiboClient {
             params: ["uid": uid],
             referer: "https://weibo.com/u/\(uid)"
         )
-        guard let profile = WeiboJsonParser.parseUserProfile(raw) else {
-            throw WeiboClientError.serverError("无法解析用户资料")
+        guard var profile = WeiboJsonParser.parseUserProfile(raw) else {
+            throw WeiboClientError.serverError("无法读取用户资料")
+        }
+        if profile.ipLocation == nil,
+           let detailRaw = try? await fetchJson(
+                path: WeiboEndpoints.profileDetail,
+                params: ["uid": uid],
+                referer: "https://weibo.com/u/\(uid)"
+           ),
+           let ip = WeiboJsonParser.parseProfileDetailIp(detailRaw) {
+            profile = UserProfile(
+                id: profile.id,
+                screenName: profile.screenName,
+                avatarUrl: profile.avatarUrl,
+                description: profile.description,
+                location: profile.location,
+                ipLocation: ip,
+                verifiedReason: profile.verifiedReason,
+                verification: profile.verification,
+                followingCount: profile.followingCount,
+                followersCount: profile.followersCount,
+                statusesCount: profile.statusesCount,
+                coverUrl: profile.coverUrl,
+                following: profile.following,
+                followMe: profile.followMe,
+                specialFollowing: profile.specialFollowing,
+                gender: profile.gender
+            )
         }
         return profile
     }
@@ -416,6 +572,15 @@ final class WeiboClient {
         let raw = try await fetchJson(
             path: WeiboEndpoints.userTimeline,
             params: ["uid": uid, "page": String(page), "feature": "0"],
+            referer: "https://weibo.com/u/\(uid)"
+        )
+        return WeiboJsonParser.parseUserTimeline(raw, page: page)
+    }
+
+    func searchUserPosts(uid: String, query: String, page: Int = 1) async throws -> TimelinePage {
+        let raw = try await fetchJson(
+            path: WeiboEndpoints.userSearch,
+            params: ["uid": uid, "page": String(page), "feature": "0", "q": query],
             referer: "https://weibo.com/u/\(uid)"
         )
         return WeiboJsonParser.parseUserTimeline(raw, page: page)
@@ -470,7 +635,15 @@ final class WeiboClient {
 
     // MARK: - Search
 
-    func loadHotSearch() async throws -> [HotSearchItem] {
+    func loadHotSearch(personal: Bool = false) async throws -> [HotSearchItem] {
+        if personal {
+            let raw = try await fetchJson(
+                path: WeiboEndpoints.searchBand,
+                params: ["last_tab": "mine"]
+            )
+            let parsed = WeiboJsonParser.parseHotSearch(raw)
+            if !parsed.isEmpty { return parsed }
+        }
         let raw = try await fetchJson(
             path: WeiboEndpoints.searchBand,
             params: ["last_tab": "hot"]
@@ -486,14 +659,16 @@ final class WeiboClient {
         return WeiboJsonParser.parseSearchSuggest(raw)
     }
 
-    func searchStatusesViaMweibo(query: String, page: Int = 1) async throws -> TimelinePage {
+    func searchStatuses(query: String, sort: SearchWeiboSort = .comprehensive, page: Int = 1) async throws -> TimelinePage {
         let cookie = try requireCookie()
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        guard let url = URL(string: "https://m.weibo.cn/api/container/getIndex?containerid=100103type%3D1%26q%3D\(encoded)&page_type=searchall&page=\(page)") else {
+        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=?#%+"))
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
+        let containerId = "100103type%3D\(sort.mweiboType)%26q%3D\(encoded)"
+        guard let url = URL(string: "https://m.weibo.cn/api/container/getIndex?containerid=\(containerId)&page_type=searchall&page=\(page)") else {
             throw WeiboClientError.invalidURL
         }
         var req = URLRequest(url: url)
-        applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/search?containerid=100103type%3D1%26q%3D\(encoded)", origin: "https://m.weibo.cn")
+        applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/search?containerid=\(containerId)", origin: "https://m.weibo.cn")
         let raw = try await perform(req)
         guard let data = raw.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -515,5 +690,52 @@ final class WeiboClient {
             }
         }
         return TimelinePage(items: items, nextCursor: items.isEmpty ? nil : String(page + 1))
+    }
+
+    func searchUsers(query: String, page: Int = 1) async throws -> [SearchUserItem] {
+        let cookie = try requireCookie()
+        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=?#%+"))
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
+        let containerId = "100103type%3D3%26q%3D\(encoded)"
+        guard let url = URL(string: "https://m.weibo.cn/api/container/getIndex?containerid=\(containerId)&page_type=searchall&page=\(page)") else {
+            throw WeiboClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/search?containerid=\(containerId)", origin: "https://m.weibo.cn")
+        let raw = try await perform(req)
+        guard let data = raw.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inner = root["data"] as? [String: Any],
+              let cards = inner["cards"] as? [[String: Any]] else {
+            return []
+        }
+        var users: [SearchUserItem] = []
+        var seen: Set<String> = []
+        func appendUser(_ dict: [String: Any]) {
+            let uid = (dict["idstr"] as? String) ?? (dict["id"] as? NSNumber)?.stringValue ?? (dict["id"] as? String) ?? ""
+            guard !uid.isEmpty, !seen.contains(uid) else { return }
+            seen.insert(uid)
+            let avatar = (dict["avatar_large"] as? String) ?? (dict["profile_image_url"] as? String)
+            let followers = (dict["followers_count_str"] as? String)
+                ?? WeiboJsonParser.formatCount((dict["followers_count"] as? NSNumber)?.int64Value ?? 0)
+            users.append(SearchUserItem(
+                id: uid,
+                screenName: (dict["screen_name"] as? String) ?? "用户",
+                avatarUrl: avatar?.hasPrefix("//") == true ? "https:" + avatar! : avatar,
+                description: (dict["description"] as? String) ?? "",
+                followersCount: followers,
+                verified: (dict["verified"] as? Bool) ?? ((dict["verified"] as? NSNumber)?.intValue != 0),
+                verification: WeiboJsonParser.parseUserVerification(dict)
+            ))
+        }
+        for card in cards {
+            if let user = card["user"] as? [String: Any] { appendUser(user) }
+            if let group = card["card_group"] as? [[String: Any]] {
+                for sub in group {
+                    if let user = sub["user"] as? [String: Any] { appendUser(user) }
+                }
+            }
+        }
+        return users
     }
 }

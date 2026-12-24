@@ -1,64 +1,45 @@
 import SwiftUI
 
 struct HomeTimelineView: View {
-    @Binding var selectedKind: TimelineKind
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboClientHolder.self) private var holder
     @Environment(WeiboAccountStore.self) private var accountStore
     @Environment(ThemeSettings.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var items: [FeedItem] = []
     @State private var nextCursor: String?
     @State private var isLoading = false
     @State private var isLoadingMore = false
-    @State private var errorMessage: String?
-    @State private var refreshBanner: String?
+    @State private var expandingIds: Set<String> = []
+
+    @State private var visibleIndex: Int = 1
+    @State private var showPositionPill = false
+    @State private var hidePillTask: Task<Void, Never>?
 
     @State private var detailItem: FeedItem?
     @State private var profileUid: String?
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @State private var composeTarget: ComposeMode?
-    @State private var showLoginSheet = false
 
     var body: some View {
         NavigationStack {
-            Group {
+            ZStack {
+                AppPalette.background(colorScheme).ignoresSafeArea()
+
                 if !accountStore.isLoggedIn {
-                    notLoggedInView
+                    BrandLoginPrompt(
+                        title: "登录微博",
+                        subtitle: "登录后即可浏览关注动态、自定义分组与完整互动功能"
+                    ) {
+                        coordinator.openLogin(addingSecondary: false)
+                    }
                 } else {
-                    timelineList
+                    feedScrollView
                 }
             }
-            .navigationTitle(selectedKind.label)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        ForEach(TimelineKind.allCases) { kind in
-                            Button {
-                                selectedKind = kind
-                            } label: {
-                                Label(kind.label, systemImage: kind == selectedKind ? "checkmark" : kind.systemImage)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(selectedKind.label)
-                                .font(.headline)
-                            Image(systemName: "chevron.down")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(.primary)
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await refresh(showToast: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $detailItem) { item in
                 StatusDetailView(initialItem: item)
             }
@@ -73,139 +54,206 @@ struct HomeTimelineView: View {
             }
             .sheet(item: $composeTarget) { mode in
                 ComposeView(mode: mode) {
+                    coordinator.showToast("发送成功")
                     Task { await refresh(showToast: false) }
                 }
             }
-            .sheet(isPresented: $showLoginSheet) {
-                AccountLoginView {
-                    Task { await refresh(showToast: false) }
-                }
+            .task(id: "\(coordinator.timelineSelection.cacheKey)-\(accountStore.activeUid ?? "")-\(accountStore.sessionEpoch)") {
+                await loadChannelFromCacheThenRefresh()
             }
-            .task(id: "\(selectedKind.rawValue)-\(accountStore.activeUid ?? "")") {
-                if accountStore.isLoggedIn {
-                    await refresh(showToast: false)
-                }
+            .onChange(of: coordinator.homeRefreshTrigger) { _, _ in
+                Task { await refresh(showToast: false) }
             }
         }
     }
 
-    private var notLoggedInView: some View {
-        ContentUnavailableView {
-            Label("尚未登录微博", systemImage: "person.crop.circle.badge.exclamationmark")
-        } description: {
-            Text("请登录微博账号以浏览关注信息流、评论与热搜。")
-        } actions: {
-            Button("去登录") {
-                showLoginSheet = true
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(theme.accentColor)
-        }
-    }
+    private var feedScrollView: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .trailing) {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        Color.clear
+                            .frame(height: 1)
+                            .id("feed_top_anchor")
 
-    private var timelineList: some View {
-        ScrollView {
-            LazyVStack(spacing: 8) {
-                if let refreshBanner {
-                    Text(refreshBanner)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(theme.accentColor)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(theme.accentColor.opacity(0.12), in: Capsule())
-                        .padding(.top, 6)
-                        .transition(.opacity)
-                }
+                        // When no cache exists yet and loading is running, keep clean blank canvas
+                        // with only a native top spinner — never flash "暂无动态".
+                        if items.isEmpty && isLoading {
+                            ProgressView()
+                                .tint(theme.accentColor)
+                                .padding(.top, 28)
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                FeedCardView(
+                                    item: item,
+                                    isCurrentUserPost: item.authorId == accountStore.activeUid,
+                                    isExpandingLongText: expandingIds.contains(item.id),
+                                    onOpenDetail: { detailItem = $0 },
+                                    onOpenProfile: { profileUid = $0 },
+                                    onTapTopic: { coordinator.openTopicSearch($0) },
+                                    onTapMention: { name in coordinator.openTopicSearch(name) },
+                                    onExpandLongText: { target in Task { await expandLongText(target) } },
+                                    onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
+                                    onPlayVideo: { playingMedia = $0 },
+                                    onLike: { target in Task { await toggleLike(target) } },
+                                    onComment: { target in detailItem = target },
+                                    onLongPressComment: { target in composeTarget = .comment(target, replyTo: nil) },
+                                    onRepost: { target in detailItem = target },
+                                    onLongPressRepost: { target in composeTarget = .repost(target) },
+                                    onFavorite: { target in Task { await toggleFavorite(target) } },
+                                    onDelete: { target in Task { await deleteStatus(target) } },
+                                    onCopyText: { msg in coordinator.showToast(msg) }
+                                )
+                                .onAppear {
+                                    handleItemAppear(index: index, item: item)
+                                }
+                            }
 
-                if isLoading && items.isEmpty {
-                    ProgressView("正在加载…")
-                        .padding(.top, 60)
-                } else if let errorMessage, items.isEmpty {
-                    ContentUnavailableView {
-                        Label("加载失败", systemImage: "wifi.exclamationmark")
-                    } description: {
-                        Text(errorMessage)
-                    } actions: {
-                        Button("重试") {
-                            Task { await refresh(showToast: false) }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .padding(.top, 40)
-                } else {
-                    ForEach(items) { item in
-                        FeedCardView(
-                            item: item,
-                            onOpenDetail: { detailItem = $0 },
-                            onOpenProfile: { profileUid = $0 },
-                            onTapTopic: { _ in },
-                            onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
-                            onPlayVideo: { playingMedia = $0 },
-                            onLike: { target in Task { await toggleLike(target) } },
-                            onComment: { target in composeTarget = .comment(target, replyTo: nil) },
-                            onRepost: { target in composeTarget = .repost(target) },
-                            onFavorite: { target in Task { await toggleFavorite(target) } }
-                        )
-                        .onAppear {
-                            if item.id == items.last?.id {
-                                Task { await loadMore() }
+                            if isLoadingMore {
+                                ProgressView()
+                                    .tint(theme.accentColor)
+                                    .padding(.vertical, 18)
                             }
                         }
                     }
-
-                    if isLoadingMore {
-                        ProgressView()
-                            .padding(.vertical, 16)
-                    } else if nextCursor != nil && !items.isEmpty {
-                        Button("加载更多") {
-                            Task { await loadMore() }
+                    .padding(.bottom, 92)
+                }
+                .background(AppPalette.background(colorScheme))
+                .refreshable {
+                    await refresh(showToast: true)
+                    if theme.refreshReturnToTop {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("feed_top_anchor", anchor: .top)
                         }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 12)
                     }
                 }
+                .onChange(of: coordinator.homeScrollToTopTrigger) { _, _ in
+                    withAnimation(.easeOut(duration: 0.28)) {
+                        proxy.scrollTo("feed_top_anchor", anchor: .top)
+                    }
+                }
+
+                // Original right-edge floating FeedPositionIndicator capsule
+                if theme.showFeedPositionIndicator && showPositionPill && items.count > 4 {
+                    FeedPositionPill(index: visibleIndex)
+                        .padding(.bottom, 100)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
-            .padding(.bottom, 84)
-        }
-        .background(Color(.systemGroupedBackground))
-        .refreshable {
-            await refresh(showToast: true)
         }
     }
 
+    private func handleItemAppear(index: Int, item: FeedItem) {
+        let nextIndex = index + 1
+        if theme.autoHideTabBar {
+            if nextIndex > visibleIndex + 1 && nextIndex > 2 {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    coordinator.isTabBarHiddenByScroll = true
+                }
+            } else if nextIndex < visibleIndex {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    coordinator.isTabBarHiddenByScroll = false
+                }
+            }
+        } else if coordinator.isTabBarHiddenByScroll {
+            coordinator.isTabBarHiddenByScroll = false
+        }
+
+        if nextIndex != visibleIndex {
+            visibleIndex = nextIndex
+            if theme.showFeedPositionIndicator && nextIndex > 1 {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showPositionPill = true
+                }
+                hidePillTask?.cancel()
+                hidePillTask = Task {
+                    try? await Task.sleep(for: .seconds(1.5))
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        withAnimation(.easeIn(duration: 0.22)) {
+                            showPositionPill = false
+                        }
+                    }
+                }
+            }
+        }
+
+        if index >= max(0, items.count - 3) {
+            Task { await loadMore() }
+        }
+    }
+
+    private func loadChannelFromCacheThenRefresh() async {
+        guard accountStore.isLoggedIn, let uid = accountStore.activeUid else {
+            items = []
+            nextCursor = nil
+            isLoading = false
+            return
+        }
+        let selection = coordinator.timelineSelection
+        if let cached = TimelineCacheStore.shared.read(uid: uid, selection: selection), !cached.items.isEmpty {
+            items = cached.items
+            nextCursor = cached.nextCursor
+            isLoading = false
+            // Refresh custom groups silently in background without jarring the cached feed
+            Task { await coordinator.refreshGroupsIfNeeded(client: holder.client, uid: uid) }
+            return
+        }
+        // No cache for this channel: keep canvas clean and show top loading spinner immediately
+        items = []
+        nextCursor = nil
+        await refresh(showToast: false)
+        Task { await coordinator.refreshGroupsIfNeeded(client: holder.client, uid: uid) }
+    }
+
     private func refresh(showToast: Bool) async {
-        guard accountStore.isLoggedIn else { return }
+        guard accountStore.isLoggedIn, let uid = accountStore.activeUid else { return }
+        let selection = coordinator.timelineSelection
         isLoading = true
-        errorMessage = nil
         do {
             let oldIds = Set(items.map(\.id))
-            let page = try await holder.client.loadTimeline(kind: selectedKind, cursor: nil)
+            let page = try await holder.client.loadTimeline(selection: selection, cursor: nil)
             items = page.items
             nextCursor = page.nextCursor
+            TimelineCacheStore.shared.write(page, uid: uid, selection: selection)
             if showToast {
                 let newCount = page.items.filter { !oldIds.contains($0.id) }.count
-                showBanner(newCount > 0 ? "更新了 \(newCount) 条新微博" : "已是最新内容")
+                coordinator.showToast(newCount > 0 ? "更新了 \(newCount) 条新微博" : "已是最新内容")
             }
         } catch {
-            errorMessage = error.localizedDescription
+            let msg = UserFriendlyMessages.sanitizeError(error, fallback: "刷新失败，请稍后重试")
+            if !msg.isEmpty {
+                coordinator.showToast(msg, isLoggedIn: accountStore.isLoggedIn)
+            }
         }
         isLoading = false
     }
 
     private func loadMore() async {
-        guard !isLoadingMore, !isLoading, let cursor = nextCursor else { return }
+        guard accountStore.isLoggedIn, !isLoadingMore, !isLoading, let cursor = nextCursor else { return }
+        let selection = coordinator.timelineSelection
         isLoadingMore = true
         do {
-            let page = try await holder.client.loadTimeline(kind: selectedKind, cursor: cursor)
+            let page = try await holder.client.loadTimeline(selection: selection, cursor: cursor)
             let existing = Set(items.map(\.id))
             let appended = page.items.filter { !existing.contains($0.id) }
             items.append(contentsOf: appended)
-            nextCursor = page.nextCursor
+            nextCursor = appended.isEmpty ? nil : page.nextCursor
         } catch {
-            // Keep existing items on pagination failure
+            // Preserve existing timeline on pagination errors
         }
         isLoadingMore = false
+    }
+
+    private func expandLongText(_ target: FeedItem) async {
+        guard !expandingIds.contains(target.id) else { return }
+        expandingIds.insert(target.id)
+        defer { expandingIds.remove(target.id) }
+        if let full = try? await holder.client.expandLongText(statusId: target.statusId),
+           let idx = items.firstIndex(where: { $0.id == target.id }) {
+            items[idx] = items[idx].updatingText(full, isLongText: false, requiresFetch: false)
+        }
     }
 
     private func toggleLike(_ item: FeedItem) async {
@@ -218,6 +266,7 @@ struct HomeTimelineView: View {
         } catch {
             items[idx].liked = !targetLike
             items[idx].likesCount = WeiboJsonParser.bumpDisplayCount(items[idx].likesCount, delta: targetLike ? -1 : 1)
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "点赞失败"))
         }
     }
 
@@ -227,18 +276,48 @@ struct HomeTimelineView: View {
         items[idx].favorited = nextFav
         do {
             try await holder.client.setFavorite(item: item, favorite: nextFav)
-            showBanner(nextFav ? "已收藏" : "已取消收藏")
+            coordinator.showToast(nextFav ? "已收藏" : "已取消收藏")
         } catch {
             items[idx].favorited = !nextFav
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "操作失败"))
         }
     }
 
-    private func showBanner(_ text: String) {
-        withAnimation { refreshBanner = text }
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            withAnimation { refreshBanner = nil }
+    private func deleteStatus(_ item: FeedItem) async {
+        do {
+            try await holder.client.deleteStatus(statusId: item.id)
+            items.removeAll { $0.id == item.id }
+            coordinator.showToast("已删除微博")
+        } catch {
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "删除失败"))
         }
+    }
+}
+
+// MARK: - Original Right-Edge Floating Feed Position Indicator Pill
+
+private struct FeedPositionPill: View {
+    let index: Int
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text("\(index)")
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(minWidth: 20)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(
+                    (colorScheme == .dark ? Color(hex: 0x5A5A60) : Color(hex: 0xAEAEB4)).opacity(0.92),
+                    in: Capsule()
+                )
+
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill((colorScheme == .dark ? Color(hex: 0x5A5A60) : Color(hex: 0xAEAEB4)).opacity(0.92))
+                .frame(width: 4, height: 28)
+        }
+        .padding(.trailing, 2)
     }
 }
 

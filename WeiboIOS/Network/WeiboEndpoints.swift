@@ -2,7 +2,7 @@ import Foundation
 
 enum WeiboEndpoints {
     static let home = "https://weibo.com/"
-    static let passportLogin = "https://passport.weibo.cn/signin/login"
+    static let passportLogin = "https://passport.weibo.cn/signin/login?r=https%3A%2F%2Fweibo.com%2F"
     static let passportOrigin = "https://passport.weibo.cn/"
     static let friendsCircleGid = "100097312739005"
 
@@ -11,6 +11,7 @@ enum WeiboEndpoints {
     static let groupTimeline = "/ajax/feed/groupstimeline"
     static let hotTimeline = "/ajax/feed/hottimeline"
     static let allGroups = "/ajax/feed/allGroups"
+    static let profileGroups = "/ajax/profile/getGroups"
     static let favorites = "/ajax/favorites/all_fav"
     static let statusFavoriteCreate = "/ajax/statuses/createFavorites"
     static let statusFavoriteDestroy = "/ajax/statuses/destoryFavorites"
@@ -26,6 +27,7 @@ enum WeiboEndpoints {
     static let profileInfo = "/ajax/profile/info"
     static let profileDetail = "/ajax/profile/detail"
     static let userTimeline = "/ajax/statuses/mymblog"
+    static let userSearch = "/ajax/profile/searchblog"
     static let profileImageWall = "/ajax/profile/getImageWall"
     static let followCreate = "/ajax/friendships/create"
     static let followDestroy = "/ajax/friendships/destory"
@@ -34,19 +36,4 @@ enum WeiboEndpoints {
     static let cancelLike = "/ajax/statuses/cancelLike"
     static let searchBand = "/ajax/side/searchBand"
     static let searchSide = "/ajax/side/search"
-
-    static func timelinePath(for kind: TimelineKind) -> String {
-        switch kind {
-        case .following, .original:
-            return following
-        case .friendsCircle:
-            return groupTimeline
-        case .favorites:
-            return favorites
-        case .liked:
-            return likedStatuses
-        case .hot:
-            return hotTimeline
-        }
-    }
 }

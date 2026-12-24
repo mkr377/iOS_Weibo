@@ -14,6 +14,7 @@ final class WeiboClientHolder {
 struct WeiboIOSApp: App {
     @State private var accountStore: WeiboAccountStore
     @State private var clientHolder: WeiboClientHolder
+    @State private var coordinator = AppCoordinator()
     @State private var theme = ThemeSettings()
 
     init() {
@@ -27,6 +28,7 @@ struct WeiboIOSApp: App {
             ContentView()
                 .environment(accountStore)
                 .environment(clientHolder)
+                .environment(coordinator)
                 .environment(theme)
                 .tint(theme.accentColor)
                 .preferredColorScheme(theme.appearance.colorScheme)

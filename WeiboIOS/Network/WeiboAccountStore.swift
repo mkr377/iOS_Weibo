@@ -12,10 +12,12 @@ final class WeiboAccountStore {
 
     var accounts: [SavedAccount] = []
     var activeUid: String?
+    /// Increments whenever the active session changes (login, switch, logout) so views reset cleanly.
+    var sessionEpoch: Int = 0
 
     var activeAccount: SavedAccount? {
-        guard let activeUid else { return accounts.first }
-        return accounts.first { $0.uid == activeUid } ?? accounts.first
+        guard let activeUid, !activeUid.isEmpty else { return nil }
+        return accounts.first { $0.uid == activeUid }
     }
 
     var isLoggedIn: Bool {
@@ -34,6 +36,25 @@ final class WeiboAccountStore {
             .contains { $0.hasPrefix("SUB=") && $0.count > 4 }
     }
 
+    static func hasAnyWeiboSessionCookie(in cookies: [HTTPCookie]) -> Bool {
+        cookies.contains { cookie in
+            let domain = cookie.domain.lowercased()
+            guard domain.contains("weibo.com") || domain.contains("weibo.cn") || domain.contains("sina.com.cn") else {
+                return false
+            }
+            let name = cookie.name.uppercased()
+            return (name == "SUB" || name == "SUBP" || name == "ALF" || name == "SSOLoginState".uppercased())
+                && !cookie.value.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+    }
+
+    static func hasWeiboComSubCookie(in cookies: [HTTPCookie]) -> Bool {
+        cookies.contains { cookie in
+            let domain = cookie.domain.lowercased()
+            return domain.contains("weibo.com") && cookie.name == "SUB" && cookie.value.count > 4
+        }
+    }
+
     static func extractCookieValue(_ cookie: String, name: String) -> String? {
         let prefix = "\(name)="
         for part in cookie.split(separator: ";") {
@@ -48,7 +69,13 @@ final class WeiboAccountStore {
 
     static func buildCookieHeader(from cookies: [HTTPCookie]) -> String {
         var latest: [String: String] = [:]
-        for cookie in cookies {
+        // Prefer .weibo.com cookies over .weibo.cn if duplicated
+        let sorted = cookies.sorted { lhs, rhs in
+            let lCom = lhs.domain.lowercased().contains("weibo.com") ? 1 : 0
+            let rCom = rhs.domain.lowercased().contains("weibo.com") ? 1 : 0
+            return lCom < rCom
+        }
+        for cookie in sorted {
             let domain = cookie.domain.lowercased()
             if domain.contains("weibo.com") || domain.contains("weibo.cn") {
                 latest[cookie.name] = cookie.value
@@ -60,7 +87,7 @@ final class WeiboAccountStore {
             .joined(separator: "; ")
     }
 
-    func upsertAccount(uid: String, screenName: String, avatarUrl: String?, cookieHeader: String) {
+    func upsertAccount(uid: String, screenName: String, avatarUrl: String?, cookieHeader: String) async {
         guard !uid.isEmpty else { return }
         if let index = accounts.firstIndex(where: { $0.uid == uid }) {
             accounts[index].screenName = screenName.isEmpty ? accounts[index].screenName : screenName
@@ -71,7 +98,7 @@ final class WeiboAccountStore {
             accounts.insert(
                 SavedAccount(
                     uid: uid,
-                    screenName: screenName.isEmpty ? "用户 \(uid)" : screenName,
+                    screenName: screenName.isEmpty ? "微博用户" : screenName,
                     avatarUrl: avatarUrl,
                     cookieHeader: cookieHeader,
                     updatedAt: Date()
@@ -80,12 +107,14 @@ final class WeiboAccountStore {
             )
         }
         activeUid = uid
+        sessionEpoch += 1
         save()
+        await syncCookieHeaderToWKWebView(cookieHeader)
     }
 
     func updateActiveCookie(_ cookieHeader: String) {
         guard Self.hasAuthenticatedCookie(cookieHeader) else { return }
-        guard let uid = activeUid ?? accounts.first?.uid,
+        guard let uid = activeUid,
               let index = accounts.firstIndex(where: { $0.uid == uid }) else {
             return
         }
@@ -97,20 +126,35 @@ final class WeiboAccountStore {
     func switchAccount(to uid: String) async {
         guard let target = accounts.first(where: { $0.uid == uid }) else { return }
         activeUid = uid
+        sessionEpoch += 1
         save()
+        await clearWKWebViewSessionData()
         await syncCookieHeaderToWKWebView(target.cookieHeader)
     }
 
+    /// Sign out of the active account while keeping saved accounts list intact unless removed.
+    func logoutCurrentAccount() async {
+        activeUid = nil
+        sessionEpoch += 1
+        save()
+        TimelineCacheStore.shared.clearAll()
+        await clearWKWebViewSessionData()
+    }
+
     func removeAccount(uid: String) async {
+        let wasActive = (activeUid == uid)
         accounts.removeAll { $0.uid == uid }
-        if activeUid == uid {
+        if wasActive {
             activeUid = accounts.first?.uid
+            sessionEpoch += 1
         }
         save()
-        if let next = activeAccount {
-            await syncCookieHeaderToWKWebView(next.cookieHeader)
-        } else {
-            await clearWKWebViewCookies()
+        if wasActive {
+            TimelineCacheStore.shared.clearAll()
+            await clearWKWebViewSessionData()
+            if let next = activeAccount {
+                await syncCookieHeaderToWKWebView(next.cookieHeader)
+            }
         }
     }
 
@@ -143,15 +187,26 @@ final class WeiboAccountStore {
         }
     }
 
-    func clearWKWebViewCookies() async {
+    func clearWKWebViewSessionData() async {
         let dataStore = WKWebsiteDataStore.default()
         let cookies = await dataStore.httpCookieStore.allCookies()
-        for cookie in cookies where cookie.domain.contains("weibo") {
-            await dataStore.httpCookieStore.deleteCookie(cookie)
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased()
+            if domain.contains("weibo") || domain.contains("sina") {
+                await dataStore.httpCookieStore.deleteCookie(cookie)
+            }
         }
+        let types: Set<String> = [
+            WKWebsiteDataTypeCookies,
+            WKWebsiteDataTypeLocalStorage,
+            WKWebsiteDataTypeSessionStorage,
+            WKWebsiteDataTypeIndexedDBDatabases,
+            WKWebsiteDataTypeWebSQLDatabases,
+        ]
+        await dataStore.removeData(ofTypes: types, modifiedSince: .distantPast)
     }
 
-    // MARK: - Persistence (Keychain with UserDefaults active UID)
+    // MARK: - Persistence (Keychain + UserDefaults active UID)
 
     private func load() {
         activeUid = UserDefaults.standard.string(forKey: Self.activeUidKey)
@@ -159,10 +214,17 @@ final class WeiboAccountStore {
         if let decoded = try? JSONDecoder().decode([SavedAccount].self, from: data) {
             accounts = decoded
         }
+        if let activeUid, !accounts.contains(where: { $0.uid == activeUid }) {
+            self.activeUid = nil
+        }
     }
 
     private func save() {
-        UserDefaults.standard.set(activeUid, forKey: Self.activeUidKey)
+        if let activeUid {
+            UserDefaults.standard.set(activeUid, forKey: Self.activeUidKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.activeUidKey)
+        }
         guard let data = try? JSONEncoder().encode(accounts) else { return }
         writeKeychain(data)
     }

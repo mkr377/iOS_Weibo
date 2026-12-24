@@ -1,20 +1,55 @@
 import Foundation
 
+// MARK: - Verification Badge (Official Weibo 6 Variants)
+
+enum UserVerification: String, Codable, Hashable, Sendable {
+    case gold
+    case yellow
+    case orange
+    case blue
+    case red
+    case grey
+
+    var assetName: String {
+        switch self {
+        case .gold: return "ic_verified_gold"
+        case .yellow: return "ic_verified_yellow"
+        case .orange: return "ic_verified_orange"
+        case .blue: return "ic_verified_blue"
+        case .red: return "ic_verified_red"
+        case .grey: return "ic_verified_grey"
+        }
+    }
+}
+
 // MARK: - Timeline & Feed Models
 
-struct TimelinePage: Hashable, Sendable {
+struct TimelinePage: Codable, Hashable, Sendable {
     let items: [FeedItem]
     let nextCursor: String?
 }
 
-final class FeedItemBox: @unchecked Sendable, Hashable {
+struct TimelineGroup: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let name: String
+}
+
+final class FeedItemBox: @unchecked Sendable, Hashable, Codable {
     let value: FeedItem
     init(_ value: FeedItem) { self.value = value }
     static func == (lhs: FeedItemBox, rhs: FeedItemBox) -> Bool { lhs.value == rhs.value }
     func hash(into hasher: inout Hasher) { hasher.combine(value) }
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        self.value = try single.decode(FeedItem.self)
+    }
+    func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        try single.encode(value)
+    }
 }
 
-struct FeedItem: Identifiable, Hashable, Sendable {
+struct FeedItem: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let statusId: String
     let authorId: String
@@ -44,6 +79,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     let visibility: WeiboPostVisibility?
     let verified: Bool
     let verifiedType: Int
+    let verification: UserVerification?
 
     var retweetedStatus: FeedItem? { retweetedBox?.value }
     var isRepost: Bool { retweetedBox != nil }
@@ -78,7 +114,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
         isPinned: Bool = false,
         visibility: WeiboPostVisibility? = nil,
         verified: Bool = false,
-        verifiedType: Int = -1
+        verifiedType: Int = -1,
+        verification: UserVerification? = nil
     ) {
         self.id = id
         self.statusId = statusId
@@ -109,12 +146,22 @@ struct FeedItem: Identifiable, Hashable, Sendable {
         self.visibility = visibility
         self.verified = verified
         self.verifiedType = verifiedType
+        self.verification = verification
     }
 
     var webURL: URL? {
         let key = statusId.isEmpty ? id : statusId
         guard !authorId.isEmpty, !key.isEmpty else { return nil }
         return URL(string: "https://weibo.com/\(authorId)/\(key)")
+    }
+
+    var metadataLine: String {
+        var parts: [String] = []
+        let timeText = TimeUtils.formatWeiboTime(createdAt)
+        if !timeText.isEmpty { parts.append(timeText) }
+        if let source, !source.isEmpty { parts.append("来自 \(source)") }
+        if let ipLocation, !ipLocation.isEmpty { parts.append("发布于 \(ipLocation)") }
+        return parts.joined(separator: " ")
     }
 
     func updatingText(_ newText: String, isLongText: Bool = false, requiresFetch: Bool = false) -> FeedItem {
@@ -147,12 +194,13 @@ struct FeedItem: Identifiable, Hashable, Sendable {
             isPinned: isPinned,
             visibility: visibility,
             verified: verified,
-            verifiedType: verifiedType
+            verifiedType: verifiedType,
+            verification: verification
         )
     }
 }
 
-struct FeedImage: Identifiable, Hashable, Sendable {
+struct FeedImage: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let thumbnailUrl: String
     let largeUrl: String
@@ -169,17 +217,26 @@ struct FeedImage: Identifiable, Hashable, Sendable {
 
     var preferredAspectRatio: CGFloat {
         guard let w = width, let h = height, w > 0, h > 0 else { return 1.0 }
-        return min(max(CGFloat(w) / CGFloat(h), 0.45), 2.2)
+        return min(max(CGFloat(w) / CGFloat(h), 0.55), 2.0)
+    }
+
+    func displayUrl(for quality: FeedThumbnailQuality) -> String {
+        switch quality {
+        case .high:
+            return largeUrl.isEmpty ? thumbnailUrl : largeUrl
+        case .standard, .saver:
+            return thumbnailUrl.isEmpty ? largeUrl : thumbnailUrl
+        }
     }
 }
 
-enum MediaType: String, Hashable, Sendable {
+enum MediaType: String, Codable, Hashable, Sendable {
     case video
     case live
     case audio
 }
 
-struct FeedMedia: Identifiable, Hashable, Sendable {
+struct FeedMedia: Identifiable, Codable, Hashable, Sendable {
     var id: String { streamUrl.isEmpty ? (coverUrl ?? title) : streamUrl }
     let type: MediaType
     let title: String
@@ -212,22 +269,32 @@ struct FeedMedia: Identifiable, Hashable, Sendable {
         return String(format: "%d:%02d", m, s)
     }
 
-    var liveBadgeLabel: String? {
-        guard type == .live else { return nil }
-        if liveStatus == 1 { return "直播" }
-        if liveStatus == 3 { return "回放" }
-        return "未开播"
+    var playHintLabel: String {
+        if type == .live {
+            if liveStatus == 1 { return "直播中" }
+            if liveStatus == 3 { return "回放" }
+            return "未开播"
+        }
+        if let dur = formattedDuration {
+            return "点击播放 \(dur)"
+        }
+        return "点击播放"
+    }
+
+    var coverAspectRatio: CGFloat {
+        guard let w = coverWidth, let h = coverHeight, w > 0, h > 0 else { return 16.0 / 10.0 }
+        return min(max(CGFloat(w) / CGFloat(h), 0.85), 2.1)
     }
 }
 
-struct FeedUrlEntity: Identifiable, Hashable, Sendable {
+struct FeedUrlEntity: Identifiable, Codable, Hashable, Sendable {
     var id: String { shortUrl }
     let shortUrl: String
     let displayTitle: String
     let targetUrl: String
 }
 
-enum WeiboPostVisibility: Int, CaseIterable, Identifiable, Sendable {
+enum WeiboPostVisibility: Int, CaseIterable, Identifiable, Codable, Sendable {
     case `public` = 0
     case friendsCircle = 6
     case followers = 10
@@ -253,22 +320,19 @@ enum WeiboPostVisibility: Int, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var modifyApiValue: Int {
-        self == .friendsCircle ? 2 : rawValue
-    }
-
     static func fromApiValue(_ value: Int) -> WeiboPostVisibility? {
         if value == 2 { return .friendsCircle }
         return allCases.first { $0.rawValue == value }
     }
 }
 
-// MARK: - Timeline Channel
+// MARK: - Timeline Channel & Selection
 
-enum TimelineKind: String, CaseIterable, Identifiable, Sendable {
+enum TimelineKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case following
     case original
     case friendsCircle
+    case specialFollowing
     case favorites
     case liked
     case hot
@@ -280,29 +344,82 @@ enum TimelineKind: String, CaseIterable, Identifiable, Sendable {
         case .following: return "最新微博"
         case .original: return "原创"
         case .friendsCircle: return "好友圈"
+        case .specialFollowing: return "特别关注"
         case .favorites: return "我的收藏"
         case .liked: return "我的赞"
         case .hot: return "热门"
         }
     }
 
-    var systemImage: String {
+    static let primaryMenuKinds: [TimelineKind] = [.following, .original, .friendsCircle, .specialFollowing]
+    static let secondaryMenuKinds: [TimelineKind] = [.favorites, .liked, .hot]
+}
+
+enum TimelineSelection: Hashable, Codable, Sendable {
+    case builtIn(TimelineKind)
+    case customGroup(TimelineGroup)
+
+    var label: String {
         switch self {
-        case .following: return "house.fill"
-        case .original: return "sparkles"
-        case .friendsCircle: return "person.2.fill"
-        case .favorites: return "star.fill"
-        case .liked: return "heart.fill"
-        case .hot: return "flame.fill"
+        case .builtIn(let kind): return kind.label
+        case .customGroup(let group): return group.name
+        }
+    }
+
+    var cacheKey: String {
+        switch self {
+        case .builtIn(let kind): return "builtin_\(kind.rawValue)"
+        case .customGroup(let group): return "group_\(group.id)"
         }
     }
 }
 
-// MARK: - Comments & Reposts
+// MARK: - Search Modes & Sorts
+
+enum SearchMode: String, CaseIterable, Identifiable, Sendable {
+    case weibo
+    case user
+
+    var id: String { rawValue }
+    var label: String { self == .weibo ? "微博" : "用户" }
+}
+
+enum SearchWeiboSort: String, CaseIterable, Identifiable, Sendable {
+    case comprehensive
+    case realtime
+    case hot
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .comprehensive: return "综合"
+        case .realtime: return "实时"
+        case .hot: return "热门"
+        }
+    }
+
+    var mweiboType: String {
+        switch self {
+        case .comprehensive: return "1"
+        case .realtime: return "61"
+        case .hot: return "60"
+        }
+    }
+}
+
+struct SearchHistoryEntry: Identifiable, Codable, Hashable, Sendable {
+    var id: String { key }
+    let key: String
+    let label: String
+    let userId: String?
+    let avatarUrl: String?
+}
+
+// MARK: - Comments, Reposts & Likes
 
 enum CommentSort: String, CaseIterable, Identifiable, Sendable {
-    case time = "1"
     case hot = "0"
+    case time = "1"
 
     var id: String { rawValue }
     var label: String { self == .time ? "按时间" : "按热度" }
@@ -326,6 +443,7 @@ struct CommentItem: Identifiable, Hashable, Sendable {
     let authorId: String
     let authorName: String
     let authorAvatarUrl: String?
+    let verification: UserVerification?
     let text: String
     let createdAt: String?
     let likesCount: String
@@ -343,6 +461,7 @@ struct CommentItem: Identifiable, Hashable, Sendable {
         authorId: String = "",
         authorName: String,
         authorAvatarUrl: String? = nil,
+        verification: UserVerification? = nil,
         text: String,
         createdAt: String? = nil,
         likesCount: String = "0",
@@ -357,6 +476,7 @@ struct CommentItem: Identifiable, Hashable, Sendable {
         self.authorId = authorId
         self.authorName = authorName
         self.authorAvatarUrl = authorAvatarUrl
+        self.verification = verification
         self.text = text
         self.createdAt = createdAt
         self.likesCount = likesCount
@@ -375,9 +495,15 @@ struct RepostsPage: Sendable {
     let totalCount: Int?
 }
 
+struct LikeUsersPage: Sendable {
+    let users: [SearchUserItem]
+    let nextPage: Int?
+    let totalCount: Int?
+}
+
 // MARK: - User & Search Models
 
-struct UserProfile: Identifiable, Hashable, Sendable {
+struct UserProfile: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let screenName: String
     let avatarUrl: String?
@@ -385,12 +511,14 @@ struct UserProfile: Identifiable, Hashable, Sendable {
     let location: String?
     let ipLocation: String?
     let verifiedReason: String?
+    let verification: UserVerification?
     let followingCount: String
     let followersCount: String
     let statusesCount: String
     let coverUrl: String?
     var following: Bool
     let followMe: Bool
+    let specialFollowing: Bool
     let gender: String?
 }
 
@@ -408,6 +536,7 @@ struct SearchUserItem: Identifiable, Hashable, Sendable {
     let description: String
     let followersCount: String
     let verified: Bool
+    let verification: UserVerification?
 }
 
 struct SearchSuggestResult: Sendable {

@@ -73,6 +73,29 @@ enum WeiboJsonParser {
         return s
     }
 
+    static func parseUserVerification(_ user: [String: Any]?) -> UserVerification? {
+        guard let user else { return nil }
+        if user["verified"] != nil && !boolValue(user["verified"]) {
+            return nil
+        }
+        let vType = intValue(user["verified_type"]) ?? -1
+        let vExt = intValue(user["verified_type_ext"]) ?? 0
+        switch vType {
+        case 0:
+            switch vExt {
+            case 1: return .gold
+            case 2: return .orange
+            default: return .yellow
+            }
+        case 1...7:
+            if vExt == -1 { return .grey }
+            if vType == 3 && vExt == 53 { return .red }
+            return .blue
+        default:
+            return nil
+        }
+    }
+
     static func formatCount(_ count: Int64) -> String {
         if count <= 0 { return "0" }
         if count >= 100_000_000 {
@@ -143,7 +166,7 @@ enum WeiboJsonParser {
             ?? stringValue(root["message"])
             ?? stringValue(root["error"])
             ?? defaultError
-        throw WeiboClientError.serverError(msg)
+        throw WeiboClientError.serverError(UserFriendlyMessages.sanitize(msg, fallback: defaultError))
     }
 
     // MARK: - User Config
@@ -166,13 +189,125 @@ enum WeiboJsonParser {
         let screenName = stringValue(user["screen_name"])
             ?? stringValue(user["name"])
             ?? stringValue(data["screen_name"])
-            ?? "用户 \(uid)"
+            ?? "微博用户"
         let avatar = normalizeUrl(
             stringValue(user["avatar_large"])
                 ?? stringValue(user["profile_image_url"])
                 ?? stringValue(user["avatar_hd"])
         )
         return (uid, screenName, avatar)
+    }
+
+    // MARK: - Timeline Groups (/ajax/feed/allGroups & /ajax/profile/getGroups)
+
+    private static let customGroupSectionTitles: Set<String> = ["我的分组", "自定义分组"]
+    private static let ignoredGroupSectionTitles: Set<String> = [
+        "默认分组", "系统分组", "订阅分组", "智能分组", "推荐分组",
+        "我的频道", "频道推荐", "热门微博", "发现"
+    ]
+    private static let reservedGroupNames: Set<String> = [
+        "全部关注", "最新微博", "互相关注", "悄悄关注", "特别关注", "好友圈",
+        "原创", "视频", "V+微博", "V+会员", "专属关注", "群微博", "超话",
+        "未分组", "热门", "推荐", "同城", "实时", "榜单",
+        "默认分组", "系统分组", "我的分组", "自定义分组", "订阅分组",
+        "智能分组", "推荐分组", "我的频道", "频道推荐"
+    ]
+    private static let systemGroupTypes: Set<String> = [
+        "1", "5", "9", "10", "20", "8888", "system", "sys", "smart", "recommend", "channel"
+    ]
+
+    static func parseTimelineGroups(_ raw: String) -> (groups: [TimelineGroup], specialFollowGid: String?) {
+        guard let root = jsonObject(from: raw) else { return ([], nil) }
+        var specialGid: String?
+        findSpecialFollowGid(in: root, result: &specialGid)
+
+        var collected: [TimelineGroup] = []
+        var seenIds: Set<String> = []
+
+        let topGroups = (root["groups"] as? [[String: Any]])
+            ?? ((root["data"] as? [String: Any])?["groups"] as? [[String: Any]])
+
+        if let topGroups, hasCategorizedSections(topGroups) {
+            for section in topGroups {
+                let title = (stringValue(section["title"]) ?? "").trimmingCharacters(in: .whitespaces)
+                guard customGroupSectionTitles.contains(title) else { continue }
+                let list = (section["group"] as? [[String: Any]]) ?? (section["lists"] as? [[String: Any]]) ?? []
+                collectCustomGroups(from: list, into: &collected, seenIds: &seenIds)
+            }
+            return (collected, specialGid)
+        }
+
+        let data = root["data"] as? [String: Any]
+        let candidates: [[String: Any]] =
+            (data?["custom"] as? [[String: Any]])
+            ?? (data?["lists"] as? [[String: Any]])
+            ?? (data?["groups"] as? [[String: Any]])
+            ?? (root["custom"] as? [[String: Any]])
+            ?? (root["lists"] as? [[String: Any]])
+            ?? topGroups
+            ?? []
+        collectCustomGroups(from: candidates, into: &collected, seenIds: &seenIds)
+        return (collected, specialGid)
+    }
+
+    private static func findSpecialFollowGid(in node: Any, result: inout String?) {
+        if result != nil { return }
+        if let dict = node as? [String: Any] {
+            let titles = [stringValue(dict["title"]), stringValue(dict["name"]), stringValue(dict["name_cn"])]
+                .compactMap { $0?.trimmingCharacters(in: .whitespaces) }
+            if titles.contains("特别关注") {
+                if let gid = stringValue(dict["gid"]) ?? stringValue(dict["group_id"]) ?? stringValue(dict["id"]),
+                   gid != "0" {
+                    result = gid
+                    return
+                }
+            }
+            for (_, v) in dict {
+                findSpecialFollowGid(in: v, result: &result)
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                findSpecialFollowGid(in: item, result: &result)
+            }
+        }
+    }
+
+    private static func hasCategorizedSections(_ sections: [[String: Any]]) -> Bool {
+        sections.contains { obj in
+            let title = (stringValue(obj["title"]) ?? "").trimmingCharacters(in: .whitespaces)
+            return obj["group"] is [[String: Any]]
+                || customGroupSectionTitles.contains(title)
+                || ignoredGroupSectionTitles.contains(title)
+        }
+    }
+
+    private static func collectCustomGroups(
+        from list: [[String: Any]],
+        into target: inout [TimelineGroup],
+        seenIds: inout Set<String>
+    ) {
+        for item in list {
+            if let nested = (item["group"] as? [[String: Any]]) ?? (item["lists"] as? [[String: Any]]) {
+                let title = (stringValue(item["title"]) ?? "").trimmingCharacters(in: .whitespaces)
+                if title.isEmpty || customGroupSectionTitles.contains(title) {
+                    collectCustomGroups(from: nested, into: &target, seenIds: &seenIds)
+                }
+                continue
+            }
+            guard let id = stringValue(item["gid"]) ?? stringValue(item["group_id"]) ?? stringValue(item["id"]),
+                  id != "0", !id.hasPrefix("102803"), !seenIds.contains(id) else {
+                continue
+            }
+            let name = (stringValue(item["title"]) ?? stringValue(item["name"]) ?? stringValue(item["name_cn"]) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !reservedGroupNames.contains(name) else { continue }
+            if let sysGroup = intValue(item["sysgroup"]), sysGroup != 0 { continue }
+            if let groupType = stringValue(item["type"])?.lowercased(), systemGroupTypes.contains(groupType) {
+                continue
+            }
+            seenIds.insert(id)
+            target.append(TimelineGroup(id: id, name: name))
+        }
     }
 
     // MARK: - Timeline Parsing
@@ -259,14 +394,24 @@ enum WeiboJsonParser {
         )
         let verified = boolValue(user?["verified"])
         let verifiedType = intValue(user?["verified_type"]) ?? -1
+        let verification = parseUserVerification(user)
 
         let rawText = stringValue(status["text_raw"]) ?? stringValue(status["text"]) ?? ""
         let htmlText = stringValue(status["text"]) ?? rawText
-        let text = status["text_raw"] != nil ? rawText : stripHtml(htmlText)
+        var text = status["text_raw"] != nil ? rawText : stripHtml(htmlText)
         let emoticons = extractEmoticons(from: htmlText)
 
         let isLongText = boolValue(status["isLongText"])
-        let requiresFetch = isLongText && (text.contains("全文") || text.hasSuffix("..."))
+        let requiresFetch = isLongText && (text.contains("全文") || text.hasSuffix("...") || text.hasSuffix("…"))
+        // Remove trailing literal "展开" / "...全文" so UI renders clean themed "...全文"
+        if requiresFetch {
+            for suffix in ["...全文", "…全文", "全文", "...展开", "展开"] {
+                if text.hasSuffix(suffix) {
+                    text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+        }
 
         let sourceRaw = stringValue(status["source"])
         let source = sourceRaw.map { stripHtml($0) }.flatMap { $0.isEmpty ? nil : $0 }
@@ -334,53 +479,76 @@ enum WeiboJsonParser {
             isPinned: isPinned,
             visibility: visibility,
             verified: verified,
-            verifiedType: verifiedType
+            verifiedType: verifiedType,
+            verification: verification
         )
     }
 
     private static func parseImages(from status: [String: Any]) -> [FeedImage] {
-        guard let picInfos = status["pic_infos"] as? [String: [String: Any]] else {
-            return []
+        // Desktop AJAX pic_infos
+        if let picInfos = status["pic_infos"] as? [String: [String: Any]] {
+            let picIds = (status["pic_ids"] as? [String]) ?? Array(picInfos.keys)
+            var result: [FeedImage] = []
+            for pid in picIds {
+                guard let info = picInfos[pid] else { continue }
+                let bmiddle = info["bmiddle"] as? [String: Any]
+                let large = info["large"] as? [String: Any]
+                let largest = info["largest"] as? [String: Any]
+                let original = info["original"] as? [String: Any]
+                let thumb = info["thumbnail"] as? [String: Any]
+
+                let thumbUrl = normalizeUrl(
+                    stringValue(bmiddle?["url"])
+                        ?? stringValue(large?["url"])
+                        ?? stringValue(thumb?["url"])
+                ) ?? ""
+                let largeUrl = normalizeUrl(
+                    stringValue(largest?["url"])
+                        ?? stringValue(original?["url"])
+                        ?? stringValue(large?["url"])
+                        ?? stringValue(bmiddle?["url"])
+                ) ?? thumbUrl
+                guard !largeUrl.isEmpty else { continue }
+
+                let liveVideo = normalizeUrl(stringValue(info["video"]))
+                let picType = stringValue(info["type"])?.lowercased()
+                let width = intValue(large?["width"]) ?? intValue(bmiddle?["width"])
+                let height = intValue(large?["height"]) ?? intValue(bmiddle?["height"])
+
+                result.append(FeedImage(
+                    id: pid,
+                    thumbnailUrl: thumbUrl,
+                    largeUrl: largeUrl,
+                    livePhotoVideoUrl: liveVideo,
+                    width: width,
+                    height: height,
+                    type: picType
+                ))
+            }
+            if !result.isEmpty { return result }
         }
-        let picIds = (status["pic_ids"] as? [String]) ?? Array(picInfos.keys)
-        var result: [FeedImage] = []
-        for pid in picIds {
-            guard let info = picInfos[pid] else { continue }
-            let bmiddle = info["bmiddle"] as? [String: Any]
-            let large = info["large"] as? [String: Any]
-            let largest = info["largest"] as? [String: Any]
-            let original = info["original"] as? [String: Any]
-            let thumb = info["thumbnail"] as? [String: Any]
 
-            let thumbUrl = normalizeUrl(
-                stringValue(bmiddle?["url"])
-                    ?? stringValue(large?["url"])
-                    ?? stringValue(thumb?["url"])
-            ) ?? ""
-            let largeUrl = normalizeUrl(
-                stringValue(largest?["url"])
-                    ?? stringValue(original?["url"])
-                    ?? stringValue(large?["url"])
-                    ?? stringValue(bmiddle?["url"])
-            ) ?? thumbUrl
-            guard !largeUrl.isEmpty else { continue }
-
-            let liveVideo = normalizeUrl(stringValue(info["video"]))
-            let picType = stringValue(info["type"])?.lowercased()
-            let width = intValue(large?["width"]) ?? intValue(bmiddle?["width"])
-            let height = intValue(large?["height"]) ?? intValue(bmiddle?["height"])
-
-            result.append(FeedImage(
-                id: pid,
-                thumbnailUrl: thumbUrl,
-                largeUrl: largeUrl,
-                livePhotoVideoUrl: liveVideo,
-                width: width,
-                height: height,
-                type: picType
-            ))
+        // m.weibo.cn pics array fallback (used in search results)
+        if let pics = status["pics"] as? [[String: Any]] {
+            return pics.compactMap { pic -> FeedImage? in
+                let pid = stringValue(pic["pid"]) ?? UUID().uuidString
+                let thumb = normalizeUrl(stringValue(pic["url"]))
+                let largeDict = pic["large"] as? [String: Any]
+                let large = normalizeUrl(stringValue(largeDict?["url"])) ?? thumb
+                guard let finalLarge = large, !finalLarge.isEmpty else { return nil }
+                let geo = (largeDict?["geo"] as? [String: Any]) ?? (pic["geo"] as? [String: Any])
+                return FeedImage(
+                    id: pid,
+                    thumbnailUrl: thumb ?? finalLarge,
+                    largeUrl: finalLarge,
+                    livePhotoVideoUrl: normalizeUrl(stringValue(pic["videoSrc"])),
+                    width: intValue(geo?["width"]),
+                    height: intValue(geo?["height"]),
+                    type: stringValue(pic["type"])?.lowercased()
+                )
+            }
         }
-        return result
+        return []
     }
 
     private static func parseMedias(from status: [String: Any]) -> [FeedMedia] {
@@ -397,7 +565,6 @@ enum WeiboJsonParser {
 
         var streamUrl: String?
         if let list = playbackList {
-            // Prefer mp4 stream with highest quality available
             let mp4Items = list.compactMap { entry -> (Int, String)? in
                 guard let playInfo = entry["play_info"] as? [String: Any],
                       let url = normalizeUrl(stringValue(playInfo["url"])) else { return nil }
@@ -462,7 +629,7 @@ enum WeiboJsonParser {
         }
     }
 
-    // MARK: - Comments & Reposts
+    // MARK: - Comments, Reposts & Like Users
 
     static func parseComments(_ raw: String) -> CommentsPage {
         guard let root = jsonObject(from: raw) else {
@@ -519,6 +686,7 @@ enum WeiboJsonParser {
             authorId: authorId,
             authorName: authorName,
             authorAvatarUrl: avatar,
+            verification: parseUserVerification(user),
             text: text,
             createdAt: stringValue(dict["created_at"]),
             likesCount: likes,
@@ -545,6 +713,7 @@ enum WeiboJsonParser {
                 authorId: stringValue(user?["idstr"]) ?? stringValue(user?["id"]) ?? "",
                 authorName: stringValue(user?["screen_name"]) ?? "用户",
                 authorAvatarUrl: normalizeUrl(stringValue(user?["avatar_large"]) ?? stringValue(user?["profile_image_url"])),
+                verification: parseUserVerification(user),
                 text: stringValue(dict["text_raw"]) ?? stripHtml(stringValue(dict["text"]) ?? ""),
                 createdAt: stringValue(dict["created_at"]),
                 likesCount: formatCount(int64Value(dict["attitudes_count"]) ?? 0),
@@ -553,6 +722,32 @@ enum WeiboJsonParser {
         }
         let total = intValue(root["total_number"]) ?? intValue((root["data"] as? [String: Any])?["total_number"])
         return RepostsPage(items: items, nextPage: items.isEmpty ? nil : page + 1, totalCount: total)
+    }
+
+    static func parseLikeUsers(_ raw: String, page: Int) -> LikeUsersPage {
+        guard let root = jsonObject(from: raw),
+              let data = root["data"] as? [String: Any],
+              let list = data["data"] as? [[String: Any]] else {
+            return LikeUsersPage(users: [], nextPage: nil, totalCount: nil)
+        }
+        let users = list.compactMap { entry -> SearchUserItem? in
+            let user = (entry["user"] as? [String: Any]) ?? entry
+            let uid = stringValue(user["idstr"]) ?? stringValue(user["id"]) ?? ""
+            guard !uid.isEmpty else { return nil }
+            return SearchUserItem(
+                id: uid,
+                screenName: stringValue(user["screen_name"]) ?? "用户",
+                avatarUrl: normalizeUrl(stringValue(user["avatar_large"]) ?? stringValue(user["profile_image_url"])),
+                description: stringValue(user["description"]) ?? "",
+                followersCount: formatCount(int64Value(user["followers_count"]) ?? 0),
+                verified: boolValue(user["verified"]),
+                verification: parseUserVerification(user)
+            )
+        }
+        let total = intValue(data["total_number"])
+        let maxPage = intValue(data["max"]) ?? 0
+        let next = (!users.isEmpty && (maxPage == 0 || page < maxPage)) ? page + 1 : nil
+        return LikeUsersPage(users: users, nextPage: next, totalCount: total)
     }
 
     // MARK: - Profile & Relations
@@ -564,10 +759,7 @@ enum WeiboJsonParser {
         let uid = stringValue(user["idstr"]) ?? stringValue(user["id"]) ?? ""
         guard !uid.isEmpty else { return nil }
 
-        let cover = normalizeUrl(
-            stringValue(user["cover_image_phone"])
-                ?? stringValue((user["cover_image_phone"] as? String))
-        )
+        let cover = normalizeUrl(stringValue(user["cover_image_phone"]))
         return UserProfile(
             id: uid,
             screenName: stringValue(user["screen_name"]) ?? "用户",
@@ -580,14 +772,24 @@ enum WeiboJsonParser {
             location: stringValue(user["location"]),
             ipLocation: stringValue(user["ip_location"])?.replacingOccurrences(of: "IP属地：", with: ""),
             verifiedReason: stringValue(user["verified_reason"]),
+            verification: parseUserVerification(user),
             followingCount: formatCount(int64Value(user["friends_count"]) ?? 0),
             followersCount: formatCount(int64Value(user["followers_count"]) ?? 0),
             statusesCount: formatCount(int64Value(user["statuses_count"]) ?? 0),
             coverUrl: cover,
             following: boolValue(user["following"]),
             followMe: boolValue(user["follow_me"]),
+            specialFollowing: boolValue(user["special_follow"]),
             gender: stringValue(user["gender"])
         )
+    }
+
+    static func parseProfileDetailIp(_ raw: String) -> String? {
+        guard let root = jsonObject(from: raw),
+              let data = root["data"] as? [String: Any],
+              let ip = stringValue(data["ip_location"]) else { return nil }
+        let cleaned = ip.replacingOccurrences(of: "IP属地：", with: "").trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     static func parseImageWall(_ raw: String) -> [FeedImage] {
@@ -627,7 +829,8 @@ enum WeiboJsonParser {
                 avatarUrl: normalizeUrl(stringValue(user["avatar_large"]) ?? stringValue(user["profile_image_url"])),
                 description: stringValue(user["description"]) ?? "",
                 followersCount: formatCount(int64Value(user["followers_count"]) ?? 0),
-                verified: boolValue(user["verified"])
+                verified: boolValue(user["verified"]),
+                verification: parseUserVerification(user)
             )
         }
         let next = intValue(root["next_cursor"])
@@ -643,6 +846,7 @@ enum WeiboJsonParser {
             return []
         }
         return realtime.compactMap { entry in
+            if boolValue(entry["is_ad"]) || intValue(entry["is_ad"]) == 1 { return nil }
             guard let word = stringValue(entry["word"]) ?? stringValue(entry["note"]) else { return nil }
             let label = stringValue(entry["icon_desc"]) ?? stringValue(entry["label_name"]) ?? ""
             let heat = int64Value(entry["num"]) ?? 0
@@ -666,7 +870,8 @@ enum WeiboJsonParser {
                 avatarUrl: normalizeUrl(stringValue(u["avatar"])),
                 description: stringValue(u["desc"]) ?? "",
                 followersCount: stringValue(u["followers_count"]) ?? "",
-                verified: boolValue(u["verified"])
+                verified: boolValue(u["verified"]),
+                verification: parseUserVerification(u)
             )
         }
         return SearchSuggestResult(hotQueries: querys, users: users)

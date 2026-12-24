@@ -1,30 +1,45 @@
 import SwiftUI
+import UIKit
 
 struct StatusDetailView: View {
     let initialItem: FeedItem
-    @Environment(WeiboClientHolder.self) private var holder
-    @Environment(ThemeSettings.self) private var theme
 
-    enum DetailTab: String, CaseIterable, Identifiable {
-        case comments = "评论"
-        case reposts = "转发"
-        var id: String { rawValue }
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppCoordinator.self) private var coordinator
+    @Environment(WeiboClientHolder.self) private var holder
+    @Environment(WeiboAccountStore.self) private var accountStore
+    @Environment(ThemeSettings.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    enum DetailSection: Int, CaseIterable, Identifiable {
+        case comments = 0
+        case reposts = 1
+        case likes = 2
+
+        var id: Int { rawValue }
     }
 
     @State private var item: FeedItem
-    @State private var selectedTab: DetailTab = .comments
-    @State private var commentSort: CommentSort = .time
+    @State private var section: DetailSection = .comments
+    @State private var commentSort: CommentSort = .hot
 
     @State private var comments: [CommentItem] = []
     @State private var commentsCursor: String?
+    @State private var isLoadingComments = false
+
     @State private var reposts: [CommentItem] = []
     @State private var repostsPage: Int? = 1
-    @State private var isLoading = false
+    @State private var isLoadingReposts = false
+
+    @State private var likeUsers: [SearchUserItem] = []
+    @State private var likesPage: Int? = 1
+    @State private var isLoadingLikes = false
 
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @State private var composeMode: ComposeMode?
     @State private var profileUid: String?
+    @State private var nestedDetailItem: FeedItem?
 
     init(initialItem: FeedItem) {
         self.initialItem = initialItem
@@ -32,156 +47,75 @@ struct StatusDetailView: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                FeedCardView(
-                    item: item,
-                    onOpenDetail: { _ in },
-                    onOpenProfile: { profileUid = $0 },
-                    onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
-                    onPlayVideo: { playingMedia = $0 },
-                    onLike: { _ in Task { await toggleLike() } },
-                    onComment: { _ in composeMode = .comment(item, replyTo: nil) },
-                    onRepost: { _ in composeMode = .repost(item) },
-                    onFavorite: { _ in Task { await toggleFavorite() } }
-                )
+        ZStack {
+            AppPalette.background(colorScheme).ignoresSafeArea()
 
-                Divider()
-
-                // Tab bar + sort toggle
-                HStack(spacing: 20) {
-                    ForEach(DetailTab.allCases) { tab in
-                        Button {
-                            selectedTab = tab
-                            if tab == .reposts && reposts.isEmpty {
-                                Task { await loadReposts(reset: true) }
-                            }
-                        } label: {
-                            VStack(spacing: 4) {
-                                Text(tab == .comments ? "评论 \(item.commentsCount)" : "转发 \(item.repostsCount)")
-                                    .font(.subheadline.weight(selectedTab == tab ? .semibold : .regular))
-                                    .foregroundStyle(selectedTab == tab ? .primary : .secondary)
-                                Capsule()
-                                    .fill(selectedTab == tab ? theme.accentColor : .clear)
-                                    .frame(width: 28, height: 3)
+            // Original DetailScreen rounded 8pt card shell with 8pt outer frame
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    VStack(spacing: 0) {
+                        stickyAuthorHeader {
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                proxy.scrollTo("detail_top", anchor: .top)
                             }
                         }
-                        .buttonStyle(.plain)
-                    }
 
-                    Spacer()
+                        Divider().overlay(AppPalette.divider(colorScheme).opacity(0.45))
 
-                    if selectedTab == .comments {
-                        Button {
-                            commentSort = commentSort == .time ? .hot : .time
-                            Task { await loadComments(reset: true) }
-                        } label: {
-                            Label(commentSort.label, systemImage: "arrow.up.arrow.down")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color(.systemBackground))
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                                Color.clear.frame(height: 1).id("detail_top")
 
-                Divider()
+                                FeedCardView(
+                                    item: item,
+                                    showAuthorRow: false,
+                                    showActions: false,
+                                    isCurrentUserPost: item.authorId == accountStore.activeUid,
+                                    onOpenDetail: { target in
+                                        if target.id != item.id { nestedDetailItem = target }
+                                    },
+                                    onOpenProfile: { profileUid = $0 },
+                                    onTapTopic: { topic in
+                                        dismiss()
+                                        coordinator.openTopicSearch(topic)
+                                    },
+                                    onTapMention: { name in
+                                        dismiss()
+                                        coordinator.openTopicSearch(name)
+                                    },
+                                    onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
+                                    onPlayVideo: { playingMedia = $0 }
+                                )
 
-                if isLoading && (selectedTab == .comments ? comments.isEmpty : reposts.isEmpty) {
-                    HStack {
-                        Spacer()
-                        ProgressView().padding(.vertical, 32)
-                        Spacer()
-                    }
-                } else if selectedTab == .comments {
-                    if comments.isEmpty {
-                        ContentUnavailableView("暂无评论", systemImage: "bubble.right")
-                            .padding(.vertical, 30)
-                    } else {
-                        ForEach(comments) { comment in
-                            CommentRowView(
-                                comment: comment,
-                                statusAuthorId: item.authorId,
-                                showLikes: theme.showCommentLikes,
-                                onTapAuthor: { profileUid = $0 },
-                                onReply: { composeMode = .comment(item, replyTo: comment) }
-                            )
-                            Divider().padding(.leading, 56)
-                        }
-                        if commentsCursor != nil {
-                            Button("加载更多评论") {
-                                Task { await loadComments(reset: false) }
+                                Rectangle()
+                                    .fill(AppPalette.background(colorScheme))
+                                    .frame(height: 8)
+
+                                Section {
+                                    activeSectionContent
+                                } header: {
+                                    sectionTabBar
+                                }
                             }
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
+                            .padding(.bottom, 76)
+                        }
+                        .refreshable {
+                            await loadAll()
                         }
                     }
-                } else {
-                    if reposts.isEmpty {
-                        ContentUnavailableView("暂无转发", systemImage: "arrow.2.squarepath")
-                            .padding(.vertical, 30)
-                    } else {
-                        ForEach(reposts) { entry in
-                            CommentRowView(
-                                comment: entry,
-                                statusAuthorId: item.authorId,
-                                showLikes: false,
-                                onTapAuthor: { profileUid = $0 },
-                                onReply: {}
-                            )
-                            Divider().padding(.leading, 56)
-                        }
-                    }
+                    .background(AppPalette.surface(colorScheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
                 }
             }
-            .padding(.bottom, 80)
         }
-        .background(Color(.systemBackground))
-        .navigationTitle("微博正文")
-        .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 12) {
-                Button {
-                    composeMode = .comment(item, replyTo: nil)
-                } label: {
-                    HStack {
-                        Image(systemName: "square.and.pencil")
-                        Text("写评论…")
-                        Spacer()
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color(.secondarySystemBackground), in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    composeMode = .repost(item)
-                } label: {
-                    Image(systemName: "arrow.2.squarepath")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.secondary)
-                        .padding(10)
-                }
-
-                Button {
-                    Task { await toggleLike() }
-                } label: {
-                    Image(systemName: item.liked ? "hand.thumbsup.fill" : "hand.thumbsup")
-                        .font(.system(size: 18))
-                        .foregroundStyle(item.liked ? .red : .secondary)
-                        .padding(10)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(.ultraThinMaterial)
+            bottomComposerBar
         }
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear { coordinator.activeSubpageDepth += 1 }
+        .onDisappear { coordinator.activeSubpageDepth = max(0, coordinator.activeSubpageDepth - 1) }
         .fullScreenCover(item: $gallerySelection) { sel in
             ImageGalleryView(images: sel.images, initialIndex: sel.index)
         }
@@ -190,19 +124,344 @@ struct StatusDetailView: View {
         }
         .sheet(item: $composeMode) { mode in
             ComposeView(mode: mode) {
+                coordinator.showToast("发送成功")
                 Task { await loadComments(reset: true) }
             }
         }
         .navigationDestination(item: $profileUid) { uid in
             ProfileView(uid: uid)
         }
-        .refreshable {
-            await loadAll()
+        .navigationDestination(item: $nestedDetailItem) { target in
+            StatusDetailView(initialItem: target)
         }
         .task {
             await loadAll()
         }
     }
+
+    // MARK: - Sticky Author Header
+
+    private func stickyAuthorHeader(onScrollTop: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(AppPalette.primaryText(colorScheme))
+                    .frame(width: 30, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                if !item.authorId.isEmpty { profileUid = item.authorId }
+            } label: {
+                WeiboAvatarView(
+                    urlString: item.authorAvatarUrl,
+                    size: 36,
+                    verification: item.verification
+                )
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.authorName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AppPalette.primaryText(colorScheme))
+                    .lineLimit(1)
+                if !item.metadataLine.isEmpty {
+                    Text(item.metadataLine)
+                        .font(.system(size: 11))
+                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onScrollTop)
+
+            Menu {
+                Button {
+                    Task { await toggleFavorite() }
+                } label: {
+                    Label(item.favorited ? "取消收藏" : "收藏", systemImage: item.favorited ? "star.slash" : "star")
+                }
+                Button {
+                    UIPasteboard.general.string = item.text
+                    coordinator.showToast("已复制正文")
+                } label: {
+                    Label("复制正文", systemImage: "doc.on.doc")
+                }
+                if let url = item.webURL {
+                    ShareLink(item: url) {
+                        Label("分享微博", systemImage: "square.and.arrow.up")
+                    }
+                    Link(destination: url) {
+                        Label("在浏览器中打开", systemImage: "safari")
+                    }
+                }
+            } label: {
+                Image("ic_chevron_down")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 17, height: 17)
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .frame(width: 30, height: 30)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(AppPalette.surface(colorScheme))
+    }
+
+    // MARK: - Section Tab Header (Comments / Reposts / Likes)
+
+    private var sectionTabBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 22) {
+                tabButton(title: "评论 \(item.commentsCount)", target: .comments)
+                tabButton(title: "转发 \(item.repostsCount)", target: .reposts)
+                tabButton(title: "赞 \(item.likesCount)", target: .likes)
+
+                Spacer()
+
+                if section == .comments {
+                    Button {
+                        commentSort = commentSort == .hot ? .time : .hot
+                        Task { await loadComments(reset: true) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(commentSort.label)
+                                .font(.system(size: 12))
+                        }
+                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .background(AppPalette.surface(colorScheme))
+
+            Divider().overlay(AppPalette.divider(colorScheme).opacity(0.4))
+        }
+    }
+
+    private func tabButton(title: String, target: DetailSection) -> some View {
+        let selected = section == target
+        return Button {
+            withAnimation(.easeOut(duration: 0.18)) {
+                section = target
+            }
+            switch target {
+            case .comments:
+                if comments.isEmpty { Task { await loadComments(reset: true) } }
+            case .reposts:
+                if reposts.isEmpty { Task { await loadReposts(reset: true) } }
+            case .likes:
+                if likeUsers.isEmpty { Task { await loadLikeUsers(reset: true) } }
+            }
+        } label: {
+            VStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? theme.accentColor : AppPalette.secondaryText(colorScheme))
+                Capsule()
+                    .fill(selected ? theme.accentColor : .clear)
+                    .frame(width: 24, height: 3)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Active Section List
+
+    @ViewBuilder
+    private var activeSectionContent: some View {
+        switch section {
+        case .comments:
+            if isLoadingComments && comments.isEmpty {
+                ProgressView()
+                    .tint(theme.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+            } else if comments.isEmpty {
+                Text("暂无评论")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 42)
+            } else {
+                ForEach(comments) { comment in
+                    DetailCommentRow(
+                        comment: comment,
+                        statusAuthorId: item.authorId,
+                        showLikes: theme.showCommentLikes,
+                        onTapAuthor: { profileUid = $0 },
+                        onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
+                        onReply: { composeMode = .comment(item, replyTo: comment) }
+                    )
+                    Divider()
+                        .overlay(AppPalette.divider(colorScheme).opacity(0.35))
+                        .padding(.leading, 56)
+                }
+                if commentsCursor != nil {
+                    Button {
+                        Task { await loadComments(reset: false) }
+                    } label: {
+                        Text(isLoadingComments ? "加载中…" : "加载更多评论")
+                            .font(.system(size: 13))
+                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+        case .reposts:
+            if isLoadingReposts && reposts.isEmpty {
+                ProgressView()
+                    .tint(theme.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+            } else if reposts.isEmpty {
+                Text("暂无转发")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 42)
+            } else {
+                ForEach(reposts) { entry in
+                    DetailCommentRow(
+                        comment: entry,
+                        statusAuthorId: item.authorId,
+                        showLikes: false,
+                        onTapAuthor: { profileUid = $0 },
+                        onTapImage: { _, _ in },
+                        onReply: {}
+                    )
+                    Divider()
+                        .overlay(AppPalette.divider(colorScheme).opacity(0.35))
+                        .padding(.leading, 56)
+                }
+            }
+
+        case .likes:
+            if isLoadingLikes && likeUsers.isEmpty {
+                ProgressView()
+                    .tint(theme.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 36)
+            } else if likeUsers.isEmpty {
+                Text("暂无点赞用户")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 42)
+            } else {
+                ForEach(likeUsers) { user in
+                    Button {
+                        profileUid = user.id
+                    } label: {
+                        HStack(spacing: 11) {
+                            WeiboAvatarView(
+                                urlString: user.avatarUrl,
+                                size: 36,
+                                verification: user.verification
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(user.screenName)
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(AppPalette.primaryText(colorScheme))
+                                if !user.description.isEmpty {
+                                    Text(user.description)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                        .overlay(AppPalette.divider(colorScheme).opacity(0.35))
+                        .padding(.leading, 60)
+                }
+            }
+        }
+    }
+
+    // MARK: - Bottom Composer Dock
+
+    private var bottomComposerBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                composeMode = .comment(item, replyTo: nil)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("写评论…")
+                        .font(.system(size: 14))
+                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(AppPalette.surfaceContainer(colorScheme), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                composeMode = .repost(item)
+            } label: {
+                Text("转发")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                let impact = UIImpactFeedbackGenerator(style: .light)
+                impact.impactOccurred()
+                Task { await toggleLike() }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(item.liked ? "已赞" : "赞")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(item.liked ? AppPalette.statusLikeRed : AppPalette.secondaryText(colorScheme))
+                    if item.liked {
+                        Image("ic_status_like")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 15, height: 15)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider().overlay(AppPalette.divider(colorScheme).opacity(0.4))
+        }
+    }
+
+    // MARK: - Networking
 
     private func loadAll() async {
         async let expand: Void = expandIfNeeded()
@@ -218,7 +477,7 @@ struct StatusDetailView: View {
     }
 
     private func loadComments(reset: Bool) async {
-        if reset { isLoading = true }
+        if reset { isLoadingComments = true }
         let cursor = reset ? nil : commentsCursor
         if let page = try? await holder.client.loadComments(item: item, sort: commentSort, cursor: cursor) {
             if reset {
@@ -229,11 +488,11 @@ struct StatusDetailView: View {
             }
             commentsCursor = page.nextCursor
         }
-        isLoading = false
+        isLoadingComments = false
     }
 
     private func loadReposts(reset: Bool) async {
-        if reset { isLoading = true }
+        if reset { isLoadingReposts = true }
         let targetPage = reset ? 1 : (repostsPage ?? 1)
         if let page = try? await holder.client.loadReposts(item: item, page: targetPage) {
             if reset {
@@ -243,7 +502,22 @@ struct StatusDetailView: View {
             }
             repostsPage = page.nextPage
         }
-        isLoading = false
+        isLoadingReposts = false
+    }
+
+    private func loadLikeUsers(reset: Bool) async {
+        if reset { isLoadingLikes = true }
+        let targetPage = reset ? 1 : (likesPage ?? 1)
+        if let page = try? await holder.client.loadLikeUsers(item: item, page: targetPage) {
+            if reset {
+                likeUsers = page.users
+            } else {
+                let ids = Set(likeUsers.map(\.id))
+                likeUsers.append(contentsOf: page.users.filter { !ids.contains($0.id) })
+            }
+            likesPage = page.nextPage
+        }
+        isLoadingLikes = false
     }
 
     private func toggleLike() async {
@@ -255,6 +529,7 @@ struct StatusDetailView: View {
         } catch {
             item.liked = !next
             item.likesCount = WeiboJsonParser.bumpDisplayCount(item.likesCount, delta: next ? -1 : 1)
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "点赞失败"))
         }
     }
 
@@ -263,81 +538,113 @@ struct StatusDetailView: View {
         item.favorited = next
         do {
             try await holder.client.setFavorite(item: item, favorite: next)
+            coordinator.showToast(next ? "已收藏" : "已取消收藏")
         } catch {
             item.favorited = !next
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "操作失败"))
         }
     }
 }
 
-private struct CommentRowView: View {
+// MARK: - Original Detail Comment Row
+
+private struct DetailCommentRow: View {
     let comment: CommentItem
     let statusAuthorId: String
     let showLikes: Bool
     let onTapAuthor: (String) -> Void
+    let onTapImage: ([FeedImage], Int) -> Void
     let onReply: () -> Void
+
     @Environment(ThemeSettings.self) private var theme
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Button {
                 if !comment.authorId.isEmpty { onTapAuthor(comment.authorId) }
             } label: {
-                AvatarView(urlString: comment.authorAvatarUrl, size: 34)
+                WeiboAvatarView(
+                    urlString: comment.authorAvatarUrl,
+                    size: 34,
+                    verification: comment.verification
+                )
             }
             .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
                     Text(comment.authorName)
-                        .font(.footnote.weight(.semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(AppPalette.primaryText(colorScheme))
+
                     if !comment.authorId.isEmpty && comment.authorId == statusAuthorId {
                         Text("博主")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(theme.accentColor)
                             .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
+                            .padding(.vertical, 1.5)
                             .background(theme.accentColor.opacity(0.14), in: Capsule())
                     }
+
                     Spacer()
+
                     if showLikes && comment.likesCount != "0" {
-                        HStack(spacing: 3) {
-                            Image(systemName: "hand.thumbsup")
-                            Text(comment.likesCount)
-                        }
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        Text("赞 \(comment.likesCount)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(AppPalette.secondaryText(colorScheme))
                     }
                 }
 
-                Text(comment.text)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
+                RichTextView(
+                    text: comment.text,
+                    urlEntities: [],
+                    fontSize: max(14, theme.bodyFontSize - 1),
+                    lineSpacing: max(2.5, theme.bodyLineSpacing - 1)
+                )
+
+                if !comment.images.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(comment.images.enumerated()), id: \.offset) { idx, img in
+                            WeiboRemoteImage(urlString: img.thumbnailUrl, contentMode: .fill)
+                                .frame(width: 88, height: 88)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .onTapGesture { onTapImage(comment.images, idx) }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
 
                 HStack(spacing: 8) {
-                    Text(TimeUtils.formatWeiboTime(comment.createdAt))
-                    if let ip = comment.ipLocation, !ip.isEmpty {
-                        Text(ip)
-                    }
+                    let t = TimeUtils.formatWeiboTime(comment.createdAt)
+                    if !t.isEmpty { Text(t) }
+                    if let ip = comment.ipLocation, !ip.isEmpty { Text(ip) }
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+                .foregroundStyle(AppPalette.secondaryText(colorScheme))
 
                 if !comment.comments.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(comment.comments.prefix(3)) { reply in
-                            Text("\(reply.authorName): \(reply.text)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            HStack(alignment: .top, spacing: 0) {
+                                Text(reply.authorName)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(theme.accentColor)
+                                Text(": \(reply.text)")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(AppPalette.primaryText(colorScheme).opacity(0.88))
+                            }
                         }
                         if let more = comment.moreInfoText, !more.isEmpty {
                             Text(more)
-                                .font(.caption)
-                                .foregroundStyle(Color(red: 0.29, green: 0.59, blue: 0.81))
+                                .font(.system(size: 12))
+                                .foregroundStyle(AppPalette.topicBlue)
                         }
                     }
-                    .padding(8)
+                    .padding(9)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                    .background(AppPalette.quotedBackground(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.top, 2)
                 }
             }
         }
