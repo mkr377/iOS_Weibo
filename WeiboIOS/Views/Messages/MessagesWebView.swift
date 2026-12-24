@@ -41,14 +41,14 @@ struct WeiboEmbeddedWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(darkMode: darkMode) }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        let config = WeiboWebViewGuard.makeGuardedConfiguration()
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.isOpaque = false
         webView.backgroundColor = .clear
-        webView.load(URLRequest(url: url))
+        webView.load(WeiboWebViewGuard.makeInternalRequest(url: url))
         return webView
     }
 
@@ -60,12 +60,39 @@ struct WeiboEmbeddedWebView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var darkMode: Bool
         var lastReloadToken: UUID?
 
         init(darkMode: Bool) {
             self.darkMode = darkMode
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let policy = WeiboWebViewGuard.handleNavigationAction(
+                navigationAction,
+                in: webView,
+                switchToDesktopUAOnWeiboHome: false
+            )
+            decisionHandler(policy)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                webView.load(WeiboWebViewGuard.makeInternalRequest(url: url))
+            }
+            return nil
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

@@ -1,7 +1,135 @@
 import SwiftUI
 import WebKit
 
-// MARK: - 1:1 Port of Refined Original AccountLoginScreen (Official Logo + Auto Cookie Sync + Offline Retry)
+// MARK: - Shared Anti-App-Jump Helpers for WKWebView (Blocks sinaweibo:// & iOS Universal Links)
+
+enum WeiboWebViewGuard {
+    static let internalHeaderKey = "X-WeiboIOS-InApp"
+    static let universalLinkHosts: Set<String> = [
+        "weibo.com",
+        "www.weibo.com",
+        "m.weibo.cn",
+        "weibo.cn",
+        "h5.sinaimg.cn",
+        "t.cn",
+    ]
+
+    static let antiJumpUserScriptSource = """
+    (function() {
+      var blockedSchemes = /^(sinaweibo|weibointernational|weibo|itms-apps|itms-appss|itmss|weixin|alipays):/i;
+      var origOpen = window.open;
+      window.open = function(url) {
+        if (typeof url === 'string' && blockedSchemes.test(url.trim())) {
+          return null;
+        }
+        return origOpen ? origOpen.apply(this, arguments) : null;
+      };
+      var origCreate = document.createElement.bind(document);
+      document.createElement = function(tag) {
+        var el = origCreate(tag);
+        if (String(tag).toLowerCase() === 'iframe') {
+          var desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+          if (desc && desc.set) {
+            Object.defineProperty(el, 'src', {
+              get: function() { return desc.get.call(this); },
+              set: function(v) {
+                if (typeof v === 'string' && blockedSchemes.test(v.trim())) {
+                  return;
+                }
+                desc.set.call(this, v);
+              }
+            });
+          }
+        }
+        return el;
+      };
+    })();
+    """
+
+    static func makeGuardedConfiguration() -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let script = WKUserScript(
+            source: antiJumpUserScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        config.userContentController.addUserScript(script)
+        return config
+    }
+
+    static func makeInternalRequest(url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.setValue("1", forHTTPHeaderField: internalHeaderKey)
+        return req
+    }
+
+    static func makeInternalRequest(from original: URLRequest) -> URLRequest {
+        var req = original
+        req.setValue("1", forHTTPHeaderField: internalHeaderKey)
+        return req
+    }
+
+    /// Evaluates navigation policy so WKWebView never jumps out to the official Weibo app or App Store.
+    /// Returns true if navigation was intercepted & handled manually (caller should cancel).
+    @MainActor
+    static func handleNavigationAction(
+        _ navigationAction: WKNavigationAction,
+        in webView: WKWebView,
+        switchToDesktopUAOnWeiboHome: Bool
+    ) -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else {
+            return .allow
+        }
+        let scheme = (url.scheme ?? "").lowercased()
+        let allowedSchemes: Set<String> = ["http", "https", "about", "blob", "data"]
+        guard allowedSchemes.contains(scheme) else {
+            // Block sinaweibo://, weibointernational://, itms-apps://, etc.
+            return .cancel
+        }
+
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+
+        // Block App Store and official "open in Weibo app" download bounce pages
+        if host == "apps.apple.com" || host == "itunes.apple.com"
+            || path.contains("/feature/downloadapp")
+            || path.contains("/download") && host.contains("weibo")
+        {
+            return .cancel
+        }
+
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+        let alreadyInternal = navigationAction.request.value(forHTTPHeaderField: internalHeaderKey) == "1"
+
+        if isMainFrame && method == "GET" && !alreadyInternal {
+            let isUniversalLinkHost = universalLinkHosts.contains(host)
+                || (host.hasSuffix(".weibo.com") && host != "passport.weibo.com")
+                || (host.hasSuffix(".weibo.cn") && host != "passport.weibo.cn")
+            let isLinkClick = navigationAction.navigationType == .linkActivated
+
+            // Programmatic webView.load() never triggers iOS Universal Links to launch the official app.
+            if isLinkClick || isUniversalLinkHost {
+                if switchToDesktopUAOnWeiboHome && (host == "weibo.com" || host == "www.weibo.com") {
+                    webView.customUserAgent = WeiboClient.desktopUserAgent
+                }
+                webView.load(makeInternalRequest(from: navigationAction.request))
+                return .cancel
+            }
+        }
+
+        // Open target="_blank" links inside the same WKWebView instead of leaving the app
+        if navigationAction.targetFrame == nil && method == "GET" {
+            webView.load(makeInternalRequest(from: navigationAction.request))
+            return .cancel
+        }
+
+        return .allow
+    }
+}
+
+// MARK: - 1:1 Port of Refined Original AccountLoginScreen (Official Logo + Anti-App-Jump + Auto Cookie Sync)
 
 struct AccountLoginView: View {
     var addingSecondaryAccount: Bool = false
@@ -31,7 +159,6 @@ struct AccountLoginView: View {
             VStack(spacing: 0) {
                 headerBar
 
-                // Subtle 2pt progress bar
                 if loadProgress > 0.02 && loadProgress < 0.99 || isSyncingCrossDomain {
                     ProgressView(value: isSyncingCrossDomain ? 0.85 : loadProgress)
                         .tint(theme.accentColor)
@@ -52,7 +179,6 @@ struct AccountLoginView: View {
 
                 ZStack {
                     LoginWKWebView(
-                        initialURL: URL(string: WeiboEndpoints.passportLogin)!,
                         command: webCommand,
                         onProgress: { loadProgress = $0 },
                         onCanGoBack: { canGoBack = $0 },
@@ -88,7 +214,6 @@ struct AccountLoginView: View {
             }
         }
         .task {
-            // Prepare clean cookie jar when adding a fresh or secondary account
             await accountStore.clearWKWebViewSessionData()
             webCommand.loadInitial()
             await pollLoginCookies()
@@ -196,7 +321,7 @@ struct AccountLoginView: View {
 
     private func pollLoginCookies() async {
         while !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(700))
+            try? await Task.sleep(for: .milliseconds(650))
             if Task.isCancelled || isVerifying { continue }
             let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
             if WeiboAccountStore.hasWeiboComSubCookie(in: cookies) {
@@ -205,7 +330,7 @@ struct AccountLoginView: View {
             } else if !crossDomainTriggered && WeiboAccountStore.hasAnyWeiboSessionCookie(in: cookies) {
                 crossDomainTriggered = true
                 isSyncingCrossDomain = true
-                webCommand.loadURL(URL(string: WeiboEndpoints.home)!)
+                webCommand.syncDesktopWeiboSession()
             }
         }
     }
@@ -221,7 +346,7 @@ struct AccountLoginView: View {
                     crossDomainTriggered = true
                     isSyncingCrossDomain = true
                     statusBanner = "正在同步登录凭证，请稍候…"
-                    webCommand.loadURL(URL(string: WeiboEndpoints.home)!)
+                    webCommand.syncDesktopWeiboSession()
                 } else {
                     statusBanner = "请先在下方完成微博登录，再点击「完成」"
                 }
@@ -260,11 +385,16 @@ private final class LoginWebCommand {
     let initialURL = URL(string: WeiboEndpoints.passportLogin)!
 
     func loadInitial() {
-        webView?.load(URLRequest(url: initialURL))
+        webView?.customUserAgent = nil
+        webView?.load(WeiboWebViewGuard.makeInternalRequest(url: initialURL))
     }
 
-    func loadURL(_ url: URL) {
-        webView?.load(URLRequest(url: url))
+    /// Loads weibo.com using desktop User-Agent programmatically so it syncs .weibo.com cookies
+    /// without ever triggering mobile "Open in Official Weibo App" redirects or Universal Links.
+    func syncDesktopWeiboSession() {
+        guard let url = URL(string: WeiboEndpoints.home) else { return }
+        webView?.customUserAgent = WeiboClient.desktopUserAgent
+        webView?.load(WeiboWebViewGuard.makeInternalRequest(url: url))
     }
 
     func reload() {
@@ -281,7 +411,6 @@ private final class LoginWebCommand {
 }
 
 private struct LoginWKWebView: UIViewRepresentable {
-    let initialURL: URL
     let command: LoginWebCommand
     let onProgress: (Double) -> Void
     let onCanGoBack: (Bool) -> Void
@@ -298,10 +427,10 @@ private struct LoginWKWebView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        let config = WeiboWebViewGuard.makeGuardedConfiguration()
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.observe(webView)
         command.webView = webView
@@ -312,7 +441,7 @@ private struct LoginWKWebView: UIViewRepresentable {
         command.webView = uiView
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let onProgress: (Double) -> Void
         let onCanGoBack: (Bool) -> Void
         let onError: (String) -> Void
@@ -341,6 +470,33 @@ private struct LoginWKWebView: UIViewRepresentable {
             }
         }
 
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            let policy = WeiboWebViewGuard.handleNavigationAction(
+                navigationAction,
+                in: webView,
+                switchToDesktopUAOnWeiboHome: true
+            )
+            decisionHandler(policy)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                webView.load(WeiboWebViewGuard.makeInternalRequest(url: url))
+            }
+            return nil
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             onCanGoBack(webView.canGoBack)
             onPageFinished(webView.url)
@@ -348,7 +504,8 @@ private struct LoginWKWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let ns = error as NSError
-            if ns.code == NSURLErrorCancelled { return }
+            // Ignore intentional cancels (code -999) and WebKit policy cancellations (code 102)
+            if ns.code == NSURLErrorCancelled || ns.code == 102 { return }
             onError("请检查网络连接后重试")
         }
     }

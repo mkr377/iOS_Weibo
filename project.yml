@@ -21,8 +21,6 @@ targets:
       - path: WeiboIOS
         excludes:
           - App/Info.plist
-    info:
-      path: WeiboIOS/App/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.weibo.ios.client

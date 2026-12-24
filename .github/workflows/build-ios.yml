@@ -19,10 +19,15 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Install XcodeGen
+      - name: Install XcodeGen (prebuilt release)
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen_pkg
+            mkdir -p "$HOME/.local/bin"
+            cp -f /tmp/xcodegen_pkg/xcodegen/bin/xcodegen "$HOME/.local/bin/xcodegen"
+            chmod +x "$HOME/.local/bin/xcodegen"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Generate Xcode project
