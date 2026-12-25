@@ -332,6 +332,15 @@ struct AccountLoginView: View {
             let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
             if WeiboAccountStore.hasWeiboComSubCookie(in: cookies) {
                 let sig = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "weibo.com")
+                // If `.weibo.com` has `SUB` but hasn't finished issuing `XSRF-TOKEN`/`WBPSESS` yet,
+                // load `https://weibo.com/` once in desktop mode so desktop session tokens are captured cleanly.
+                if !crossDomainTriggered && !WeiboAccountStore.hasWeiboDesktopSessionTokens(sig) {
+                    crossDomainTriggered = true
+                    isSyncingCrossDomain = true
+                    statusBanner = "正在同步微博网页会话…"
+                    webCommand.syncDesktopWeiboSession()
+                    continue
+                }
                 if sig != lastAutoTriedCookieSignature {
                     await checkCookiesAndFinalize(manual: false)
                     if loginCompleted { break }

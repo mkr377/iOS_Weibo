@@ -35,6 +35,44 @@ enum TimeUtils {
         return f
     }()
 
+    private static let weiboMidEpochOffset: Int64 = 515_483_463
+
+    static func parseWeiboDateMillis(_ rawCreatedAt: String?) -> Int64? {
+        guard let raw = rawCreatedAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        guard let date = weiboDateParser.date(from: raw) else {
+            return nil
+        }
+        return Int64(date.timeIntervalSince1970 * 1000.0)
+    }
+
+    static func weiboStatusIdToMillis(_ rawId: String) -> Int64? {
+        guard let numericId = Int64(rawId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        let seconds = (numericId >> 22) + weiboMidEpochOffset
+        guard seconds >= 1_000_000_000 && seconds <= 4_102_444_800 else {
+            return nil
+        }
+        return seconds * 1000
+    }
+
+    static func feedItemSortKey(_ item: FeedItem) -> Int64 {
+        if let createdMillis = parseWeiboDateMillis(item.createdAt) {
+            return createdMillis
+        }
+        return weiboStatusIdToMillis(item.statusId)
+            ?? weiboStatusIdToMillis(item.id)
+            ?? 0
+    }
+
+    static func sortFeedTimelineItems(_ items: [FeedItem]) -> [FeedItem] {
+        items.sorted { lhs, rhs in
+            feedItemSortKey(lhs) > feedItemSortKey(rhs)
+        }
+    }
+
     static func formatWeiboTime(_ rawCreatedAt: String?) -> String {
         guard let raw = rawCreatedAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return ""

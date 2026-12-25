@@ -32,12 +32,22 @@ struct ProfileView: View {
     @State private var selectedTab: ProfileTab = .posts
     @State private var posts: [FeedItem] = []
     @State private var postsPage: Int = 1
+    @State private var postsHasMore: Bool = true
+    @State private var originalPostsOnly: Bool = false
+    @State private var originalPosts: [FeedItem] = []
+    @State private var originalPostsPage: Int = 1
+    @State private var originalPostsLoaded: Bool = false
+    @State private var originalPostsHasMore: Bool = true
+    @State private var isLoadingOriginalPosts: Bool = false
+    @State private var isLoadingMoreOriginalPosts: Bool = false
+    @State private var originalPostsError: String?
     @State private var photos: [FeedImage] = []
     @State private var loadedSessionKey: String?
     @State private var likedPosts: [FeedItem] = []
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var followLoading = false
+    @State private var expandingIds: Set<String> = []
 
     @State private var searchExpanded = false
     @State private var userSearchQuery = ""
@@ -75,13 +85,35 @@ struct ProfileView: View {
                     } else {
                         switch selectedTab {
                         case .posts:
-                            postsList(posts, emptyText: "暂无微博")
+                            if accountStore.isLoggedIn {
+                                profilePostsFilterBar
+                            }
+                            if originalPostsOnly {
+                                postsList(
+                                    originalPosts,
+                                    emptyText: originalPostsError ?? "暂无原创微博",
+                                    isListLoading: isLoadingOriginalPosts,
+                                    isListLoadingMore: isLoadingMoreOriginalPosts,
+                                    hasMore: originalPostsHasMore,
+                                    retryAction: originalPostsError != nil ? {
+                                        Task { await loadOriginalPosts(refresh: true) }
+                                    } : nil
+                                )
+                            } else {
+                                postsList(
+                                    posts,
+                                    emptyText: "暂无微博",
+                                    isListLoading: isLoading,
+                                    isListLoadingMore: isLoadingMore,
+                                    hasMore: postsHasMore
+                                )
+                            }
                         case .photos:
                             photosGrid
                         case .videos:
-                            postsList(videoPosts, emptyText: "暂无视频")
+                            postsList(videoPosts, emptyText: "暂无视频", isListLoading: isLoading, isListLoadingMore: false, hasMore: false)
                         case .likes:
-                            postsList(likedPosts, emptyText: "暂无公开赞过的微博")
+                            postsList(likedPosts, emptyText: "暂无公开赞过的微博", isListLoading: isLoading, isListLoadingMore: false, hasMore: false)
                         }
                     }
                 }
@@ -101,6 +133,11 @@ struct ProfileView: View {
         }
         .onChange(of: selectedTab) { _, tab in
             Task { await loadTabIfNeeded(tab) }
+        }
+        .onChange(of: originalPostsOnly) { _, isOriginal in
+            if isOriginal && !originalPostsLoaded {
+                Task { await loadOriginalPosts(refresh: true) }
+            }
         }
         .task(id: "\(uid)-\(accountStore.sessionEpoch)") {
             await loadProfile(force: false)
@@ -400,43 +437,110 @@ struct ProfileView: View {
         }
     }
 
+    // MARK: - Profile Posts Filter Bar (Matches Android 全部 / 原创 Capsule Toggle)
+
+    private var profilePostsFilterBar: some View {
+        HStack(spacing: 8) {
+            ForEach([false, true], id: \.self) { isOriginal in
+                let label = isOriginal ? "原创" : "全部"
+                let selected = originalPostsOnly == isOriginal
+                Button {
+                    if originalPostsOnly != isOriginal {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            originalPostsOnly = isOriginal
+                        }
+                    }
+                } label: {
+                    Text(label)
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? theme.accentColor : AppPalette.secondaryText(colorScheme))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 5)
+                        .background(
+                            selected
+                                ? theme.accentColor.opacity(0.14)
+                                : AppPalette.surfaceContainer(colorScheme),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(AppPalette.surface(colorScheme))
+    }
+
     // MARK: - Content Lists & Album Grid
 
     @ViewBuilder
-    private func postsList(_ list: [FeedItem], emptyText: String) -> some View {
-        if isLoading && list.isEmpty {
+    private func postsList(
+        _ list: [FeedItem],
+        emptyText: String,
+        isListLoading: Bool = false,
+        isListLoadingMore: Bool = false,
+        hasMore: Bool = true,
+        retryAction: (() -> Void)? = nil
+    ) -> some View {
+        if isListLoading && list.isEmpty {
             ProgressView()
                 .tint(theme.accentColor)
                 .padding(.top, 44)
         } else if list.isEmpty {
-            Text(emptyText)
-                .font(.system(size: 14))
-                .foregroundStyle(AppPalette.secondaryText(colorScheme))
-                .padding(.top, 44)
+            VStack(spacing: 12) {
+                Text(emptyText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                if let retryAction {
+                    Button("重新加载", action: retryAction)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(theme.accentColor, in: Capsule())
+                }
+            }
+            .padding(.top, 44)
         } else {
             LazyVStack(spacing: 10) {
                 ForEach(list) { item in
                     FeedCardView(
                         item: item,
                         isCurrentUserPost: item.authorId == accountStore.activeUid,
+                        isExpandingLongText: expandingIds.contains(item.id),
                         onOpenDetail: { tabNavigation.push(.statusDetail($0)) },
                         onOpenProfile: { targetUid in
                             if targetUid != uid { tabNavigation.push(.profile(targetUid)) }
                         },
                         onTapTopic: { coordinator.openTopicSearch($0) },
+                        onTapMention: { name in coordinator.openTopicSearch(name) },
+                        onExpandLongText: { target in Task { await expandLongText(target) } },
                         onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                         onPlayVideo: { playingMedia = $0 },
-                        onLike: { target in Task { await togglePostLike(target) } }
+                        onLike: { target in Task { await togglePostLike(target) } },
+                        onCopyText: { msg in coordinator.showToast(msg) }
                     )
                     .onAppear {
-                        if selectedTab == .posts && !searchExpanded && item.id == posts.last?.id {
-                            Task { await loadMorePosts() }
+                        if selectedTab == .posts && !searchExpanded {
+                            if originalPostsOnly {
+                                if item.id == originalPosts.last?.id {
+                                    Task { await loadMoreOriginalPosts() }
+                                }
+                            } else if item.id == posts.last?.id {
+                                Task { await loadMorePosts() }
+                            }
                         }
                     }
                 }
-                if isLoadingMore {
+                if isListLoadingMore {
                     ProgressView()
                         .tint(theme.accentColor)
+                        .padding(.vertical, 16)
+                } else if selectedTab == .posts && !searchExpanded && !hasMore && !list.isEmpty {
+                    Text("已经到底了")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
                         .padding(.vertical, 16)
                 }
             }
@@ -489,6 +593,14 @@ struct ProfileView: View {
         if isAccountSwitch {
             profile = TimelineCacheStore.shared.readProfile(uid: uid)
             posts = []
+            postsPage = 1
+            postsHasMore = true
+            originalPostsOnly = false
+            originalPosts = []
+            originalPostsPage = 1
+            originalPostsLoaded = false
+            originalPostsHasMore = true
+            originalPostsError = nil
             photos = []
             likedPosts = []
         } else if !force, profile == nil, let cached = TimelineCacheStore.shared.readProfile(uid: uid) {
@@ -496,32 +608,90 @@ struct ProfileView: View {
         }
         isLoading = true
         postsPage = 1
+        postsHasMore = true
         async let p = try? holder.client.loadUserProfile(uid: uid)
-        async let t = try? holder.client.loadUserTimeline(uid: uid, page: 1)
+        async let t = try? holder.client.loadUserTimeline(uid: uid, page: 1, originalOnly: false)
         if let fetchedProfile = await p {
             profile = fetchedProfile
             TimelineCacheStore.shared.writeProfile(fetchedProfile)
         }
         if let timeline = await t {
-            posts = timeline.items
+            posts = timeline.items.map { $0.normalizedForDisplay() }
+            postsHasMore = timeline.nextCursor != nil && !timeline.items.isEmpty
         }
         isLoading = false
-        await loadTabIfNeeded(selectedTab)
+        if selectedTab == .posts && originalPostsOnly {
+            await loadOriginalPosts(refresh: true)
+        } else {
+            await loadTabIfNeeded(selectedTab)
+        }
     }
 
     private func loadMorePosts() async {
-        guard !isLoadingMore, !isLoading else { return }
+        guard !isLoadingMore, !isLoading, postsHasMore else { return }
         isLoadingMore = true
         let nextPage = postsPage + 1
-        if let page = try? await holder.client.loadUserTimeline(uid: uid, page: nextPage), !page.items.isEmpty {
+        if let page = try? await holder.client.loadUserTimeline(uid: uid, page: nextPage, originalOnly: false), !page.items.isEmpty {
             let existing = Set(posts.map(\.id))
-            let added = page.items.filter { !existing.contains($0.id) }
+            let added = page.items.map { $0.normalizedForDisplay() }.filter { !existing.contains($0.id) }
             if !added.isEmpty {
                 posts.append(contentsOf: added)
                 postsPage = nextPage
+                postsHasMore = page.nextCursor != nil
+            } else {
+                postsHasMore = false
             }
+        } else {
+            postsHasMore = false
         }
         isLoadingMore = false
+    }
+
+    private func loadOriginalPosts(refresh: Bool) async {
+        guard !uid.isEmpty else { return }
+        if refresh {
+            guard !isLoadingOriginalPosts else { return }
+            isLoadingOriginalPosts = true
+            originalPostsError = nil
+            do {
+                let page = try await holder.client.loadUserTimeline(uid: uid, page: 1, originalOnly: true)
+                let normalized = page.items.filter { !$0.isRepost }.map { $0.normalizedForDisplay() }
+                originalPosts = normalized
+                originalPostsPage = page.nextCursor.flatMap(Int.init).map { max(1, $0 - 1) } ?? 1
+                originalPostsHasMore = page.nextCursor != nil && !normalized.isEmpty
+                originalPostsLoaded = true
+            } catch {
+                if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                    originalPostsError = UserFriendlyMessages.sanitizeError(error, fallback: "加载原创微博失败")
+                }
+            }
+            isLoadingOriginalPosts = false
+        } else {
+            await loadMoreOriginalPosts()
+        }
+    }
+
+    private func loadMoreOriginalPosts() async {
+        guard !uid.isEmpty, !isLoadingMoreOriginalPosts, !isLoadingOriginalPosts, originalPostsHasMore else { return }
+        isLoadingMoreOriginalPosts = true
+        let nextPage = originalPostsPage + 1
+        if let page = try? await holder.client.loadUserTimeline(uid: uid, page: nextPage, originalOnly: true) {
+            let existing = Set(originalPosts.map(\.id))
+            let added = page.items
+                .filter { !$0.isRepost }
+                .map { $0.normalizedForDisplay() }
+                .filter { !existing.contains($0.id) }
+            if !added.isEmpty {
+                originalPosts.append(contentsOf: added)
+                originalPostsPage = page.nextCursor.flatMap(Int.init).map { max(nextPage, $0 - 1) } ?? nextPage
+                originalPostsHasMore = page.nextCursor != nil
+            } else {
+                originalPostsHasMore = false
+            }
+        } else {
+            originalPostsHasMore = false
+        }
+        isLoadingMoreOriginalPosts = false
     }
 
     private func loadTabIfNeeded(_ tab: ProfileTab) async {
@@ -533,7 +703,7 @@ struct ProfileView: View {
             isLoading = false
         case .likes where likedPosts.isEmpty:
             isLoading = true
-            likedPosts = (try? await holder.client.loadUserLiked(uid: uid, page: 1))?.items ?? []
+            likedPosts = ((try? await holder.client.loadUserLiked(uid: uid, page: 1))?.items ?? []).map { $0.normalizedForDisplay() }
             isLoading = false
         default:
             break
@@ -544,8 +714,28 @@ struct ProfileView: View {
         let trimmed = userSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         isSearchingUserPosts = true
-        userSearchResults = (try? await holder.client.searchUserPosts(uid: uid, query: trimmed, page: 1))?.items ?? []
+        userSearchResults = ((try? await holder.client.searchUserPosts(uid: uid, query: trimmed, page: 1))?.items ?? []).map { $0.normalizedForDisplay() }
         isSearchingUserPosts = false
+    }
+
+    private func expandLongText(_ target: FeedItem) async {
+        guard !expandingIds.contains(target.id) else { return }
+        expandingIds.insert(target.id)
+        defer { expandingIds.remove(target.id) }
+        if let full = try? await holder.client.expandLongText(statusId: target.statusId) {
+            if let idx = posts.firstIndex(where: { $0.id == target.id }) {
+                posts[idx] = posts[idx].updatingText(full, isLongText: false, requiresFetch: false)
+            }
+            if let idx = originalPosts.firstIndex(where: { $0.id == target.id }) {
+                originalPosts[idx] = originalPosts[idx].updatingText(full, isLongText: false, requiresFetch: false)
+            }
+            if let idx = likedPosts.firstIndex(where: { $0.id == target.id }) {
+                likedPosts[idx] = likedPosts[idx].updatingText(full, isLongText: false, requiresFetch: false)
+            }
+            if let idx = userSearchResults.firstIndex(where: { $0.id == target.id }) {
+                userSearchResults[idx] = userSearchResults[idx].updatingText(full, isLongText: false, requiresFetch: false)
+            }
+        }
     }
 
     private func toggleFollow(_ current: UserProfile) async {
@@ -562,16 +752,32 @@ struct ProfileView: View {
         followLoading = false
     }
 
+    private func applyLikeUpdate(id: String, liked: Bool, delta: Int) {
+        if let idx = posts.firstIndex(where: { $0.id == id }) {
+            posts[idx].liked = liked
+            posts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(posts[idx].likesCount, delta: delta)
+        }
+        if let idx = originalPosts.firstIndex(where: { $0.id == id }) {
+            originalPosts[idx].liked = liked
+            originalPosts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(originalPosts[idx].likesCount, delta: delta)
+        }
+        if let idx = likedPosts.firstIndex(where: { $0.id == id }) {
+            likedPosts[idx].liked = liked
+            likedPosts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(likedPosts[idx].likesCount, delta: delta)
+        }
+        if let idx = userSearchResults.firstIndex(where: { $0.id == id }) {
+            userSearchResults[idx].liked = liked
+            userSearchResults[idx].likesCount = WeiboJsonParser.bumpDisplayCount(userSearchResults[idx].likesCount, delta: delta)
+        }
+    }
+
     private func togglePostLike(_ item: FeedItem) async {
-        guard let idx = posts.firstIndex(where: { $0.id == item.id }) else { return }
-        let next = !posts[idx].liked
-        posts[idx].liked = next
-        posts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(posts[idx].likesCount, delta: next ? 1 : -1)
+        let next = !item.liked
+        applyLikeUpdate(id: item.id, liked: next, delta: next ? 1 : -1)
         do {
             try await holder.client.setLike(item: item, like: next)
         } catch {
-            posts[idx].liked = !next
-            posts[idx].likesCount = WeiboJsonParser.bumpDisplayCount(posts[idx].likesCount, delta: next ? -1 : 1)
+            applyLikeUpdate(id: item.id, liked: !next, delta: next ? -1 : 1)
         }
     }
 }

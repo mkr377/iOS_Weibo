@@ -11,6 +11,13 @@ struct ContentView: View {
         @Bindable var coordinator = coordinator
 
         ZStack(alignment: .bottom) {
+            // Hidden 1x1 desktop weibo.com session bridge (keeps .weibo.com cookies fresh & powers fallback fetch)
+            WeiboDesktopBridgeHostView(bridge: holder.client.desktopBridge)
+                .frame(width: 1, height: 1)
+                .opacity(0.001)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
             // Keep top-level tab states alive so switching tabs preserves scroll position
             ZStack {
                 HomeTimelineView()
@@ -128,6 +135,7 @@ struct ContentView: View {
             }
         }
         .task(id: accountStore.sessionEpoch) {
+            holder.client.resetSessionCache()
             if let cookie = accountStore.activeAccount?.cookieHeader, accountStore.isLoggedIn {
                 await accountStore.syncCookieHeaderToWKWebView(cookie)
             }

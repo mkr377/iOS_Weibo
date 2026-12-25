@@ -362,6 +362,31 @@ enum WeiboJsonParser {
 
     // MARK: - Timeline Parsing
 
+    /// Returns a server error message if the JSON explicitly rejected the request (`ok != 1`)
+    /// and returned no timeline entries. Prevents failed/expired sessions from looking like empty feeds.
+    static func timelineRejectionReason(_ raw: String) -> String? {
+        guard let root = jsonObject(from: raw) else {
+            return "微博接口响应解析失败"
+        }
+        if let ok = intValue(root["ok"]), ok != 1 {
+            let data = root["data"] as? [String: Any]
+            let hasAnyList =
+                !(dictArray(root["statuses"])?.isEmpty ?? true)
+                || !(dictArray(data?["statuses"])?.isEmpty ?? true)
+                || !(dictArray(data?["list"])?.isEmpty ?? true)
+                || !(dictArray(root["list"])?.isEmpty ?? true)
+                || !(dictArray(data?["cards"])?.isEmpty ?? true)
+                || !(dictArray(root["cards"])?.isEmpty ?? true)
+            if !hasAnyList {
+                return stringValue(root["msg"])
+                    ?? stringValue(root["message"])
+                    ?? stringValue(root["error"])
+                    ?? "登录状态可能已失效(ok=\(ok))"
+            }
+        }
+        return nil
+    }
+
     static func parseTimeline(_ raw: String) -> TimelinePage {
         guard let root = jsonObject(from: raw) else {
             return TimelinePage(items: [], nextCursor: nil)
@@ -409,10 +434,26 @@ enum WeiboJsonParser {
 
     private static func looksLikeAd(_ status: [String: Any]) -> Bool {
         if boolValue(status["is_ad"]) { return true }
-        if (intValue(status["mblogtype"]) ?? 0) == 1 { return true }
-        if (intValue(status["ad_state"]) ?? 0) == 1 { return true }
-        if let promotion = status["promotion"] as? [String: Any],
-           stringValue(promotion["type"])?.lowercased() == "ad" {
+        if status["ad_state"] != nil && !(status["ad_state"] is NSNull) {
+            if let num = intValue(status["ad_state"]) {
+                if num != 0 { return true }
+            } else {
+                return true
+            }
+        }
+        if status["promotion"] != nil && !(status["promotion"] is NSNull) { return true }
+        if status["ad_marked"] != nil && !(status["ad_marked"] is NSNull) {
+            if let num = intValue(status["ad_marked"]) {
+                if num != 0 { return true }
+            } else if boolValue(status["ad_marked"]) {
+                return true
+            }
+        }
+        let typeName = stringValue(status["mblogtypename"]) ?? ""
+        let titleText = stringValue(status["title"])
+            ?? stringValue((status["title"] as? [String: Any])?["text"])
+            ?? ""
+        if typeName.contains("广告") || titleText.contains("广告") {
             return true
         }
         return false
@@ -441,14 +482,29 @@ enum WeiboJsonParser {
         return TimelinePage(items: items, nextCursor: nextCursor)
     }
 
-    static func parseUserTimeline(_ raw: String, page: Int) -> TimelinePage {
+    static func parseUserTimeline(_ raw: String, uid: String? = nil, page: Int) -> TimelinePage {
         guard let root = jsonObject(from: raw) else {
             return TimelinePage(items: [], nextCursor: nil)
         }
         let data = root["data"] as? [String: Any]
-        let list = dictArray(data?["list"]) ?? dictArray(data?["statuses"]) ?? []
-        let items = list.compactMap { parseFeedItem($0) }
-        let nextCursor = items.isEmpty ? nil : String(page + 1)
+        let list = dictArray(data?["list"])
+            ?? dictArray(data?["statuses"])
+            ?? dictArray(root["statuses"])
+            ?? dictArray(root["list"])
+            ?? []
+        let parsed = list.compactMap { status -> FeedItem? in
+            if looksLikeAd(status) { return nil }
+            return parseFeedItem(status)
+        }
+        let expectedUid = uid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let items: [FeedItem]
+        if expectedUid.isEmpty {
+            items = parsed
+        } else {
+            let filtered = parsed.filter { $0.authorId.isEmpty || $0.authorId == expectedUid }
+            items = filtered.isEmpty ? parsed : filtered
+        }
+        let nextCursor = parsed.isEmpty ? nil : String(page + 1)
         return TimelinePage(items: items, nextCursor: nextCursor)
     }
 

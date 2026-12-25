@@ -67,10 +67,83 @@ final class WeiboAccountStore {
         return nil
     }
 
+    private static let mobileOnlyCookieNames: Set<String> = [
+        "MLOGIN",
+        "M_WEIBOCN_PARAMS",
+        "WEIBOCN_FROM",
+        "M_WEIBOCN_FEATURE",
+    ]
+
+    /// `m.weibo.cn` issues short 6-character hex `XSRF-TOKEN` values, whereas desktop `weibo.com`
+    /// issues longer (~24-char) URL-safe base64 tokens. Sending a mobile token to `weibo.com`
+    /// causes `/ajax/feed/friendstimeline` to reject or return empty results.
+    static func isLikelyMobileXsrfToken(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return trimmed.count <= 8
+    }
+
+    static func extractDesktopXsrfToken(_ cookie: String) -> String? {
+        guard let raw = extractCookieValue(cookie, name: "XSRF-TOKEN") else {
+            return nil
+        }
+        let decoded = raw.removingPercentEncoding ?? raw
+        guard !isLikelyMobileXsrfToken(decoded) else {
+            return nil
+        }
+        return decoded
+    }
+
+    static func hasWeiboDesktopSessionTokens(_ cookie: String) -> Bool {
+        guard hasAuthenticatedCookie(cookie) else { return false }
+        let hasXsrf = extractDesktopXsrfToken(cookie) != nil
+        let hasSession = extractCookieValue(cookie, name: "WBPSESS") != nil
+        return hasXsrf && hasSession
+    }
+
+    static func sanitizeWeiboComCookieHeader(_ cookie: String) -> String {
+        var cookieMap: [String: String] = [:]
+        for part in cookie.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty, !val.isEmpty, val.lowercased() != "deleted" else { continue }
+            if mobileOnlyCookieNames.contains(key.uppercased()) { continue }
+            if key == "XSRF-TOKEN" && isLikelyMobileXsrfToken(val) { continue }
+            cookieMap[key] = val
+        }
+        return cookieMap
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
     static func buildCookieHeader(from cookies: [HTTPCookie], forHost targetHost: String = "weibo.com") -> String {
         let lowerHost = targetHost.lowercased()
         let preferCn = lowerHost.contains("weibo.cn")
         var latest: [String: String] = [:]
+
+        if !preferCn {
+            // Strictly isolate `.weibo.com` cookies when `.weibo.com` already carries `SUB`,
+            // so `.weibo.cn` tokens (`XSRF-TOKEN`, `MLOGIN`, `M_WEIBOCN_PARAMS`) never poison desktop calls.
+            let weiboComCookies = cookies.filter { $0.domain.lowercased().contains("weibo.com") }
+            let hasDesktopSub = weiboComCookies.contains { $0.name == "SUB" && $0.value.count > 4 }
+            if hasDesktopSub {
+                for cookie in weiboComCookies {
+                    let name = cookie.name.trimmingCharacters(in: .whitespaces)
+                    let value = cookie.value.trimmingCharacters(in: .whitespaces)
+                    guard !name.isEmpty, !value.isEmpty, value.lowercased() != "deleted" else { continue }
+                    if mobileOnlyCookieNames.contains(name.uppercased()) { continue }
+                    if name == "XSRF-TOKEN" && isLikelyMobileXsrfToken(value) { continue }
+                    latest[name] = value
+                }
+                return latest
+                    .sorted { $0.key < $1.key }
+                    .map { "\($0.key)=\($0.value)" }
+                    .joined(separator: "; ")
+            }
+        }
 
         // Put fallback domain first, then target domain last so target domain wins on duplicate keys like SUB / XSRF-TOKEN
         let sorted = cookies.sorted { lhs, rhs in
@@ -86,18 +159,21 @@ final class WeiboAccountStore {
                 latest[cookie.name] = cookie.value
             }
         }
-        return latest
+        let joined = latest
             .sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value)" }
             .joined(separator: "; ")
+        return preferCn ? joined : sanitizeWeiboComCookieHeader(joined)
     }
 
     func upsertAccount(uid: String, screenName: String, avatarUrl: String?, cookieHeader: String) async {
         guard !uid.isEmpty else { return }
+        let cleanHeader = Self.sanitizeWeiboComCookieHeader(cookieHeader)
+        let finalHeader = Self.hasAuthenticatedCookie(cleanHeader) ? cleanHeader : cookieHeader
         if let index = accounts.firstIndex(where: { $0.uid == uid }) {
             accounts[index].screenName = screenName.isEmpty ? accounts[index].screenName : screenName
             accounts[index].avatarUrl = avatarUrl ?? accounts[index].avatarUrl
-            accounts[index].cookieHeader = cookieHeader
+            accounts[index].cookieHeader = finalHeader
             accounts[index].updatedAt = Date()
         } else {
             accounts.insert(
@@ -105,7 +181,7 @@ final class WeiboAccountStore {
                     uid: uid,
                     screenName: screenName.isEmpty ? "微博用户" : screenName,
                     avatarUrl: avatarUrl,
-                    cookieHeader: cookieHeader,
+                    cookieHeader: finalHeader,
                     updatedAt: Date()
                 ),
                 at: 0
@@ -114,24 +190,28 @@ final class WeiboAccountStore {
         activeUid = uid
         sessionEpoch += 1
         save()
-        await syncCookieHeaderToWKWebView(cookieHeader)
+        await syncCookieHeaderToWKWebView(finalHeader)
     }
 
     func updateActiveCookie(_ cookieHeader: String) {
-        guard Self.hasAuthenticatedCookie(cookieHeader) else { return }
+        let cleanHeader = Self.sanitizeWeiboComCookieHeader(cookieHeader)
+        guard Self.hasAuthenticatedCookie(cleanHeader) else { return }
         guard let uid = activeUid,
               let index = accounts.firstIndex(where: { $0.uid == uid }) else {
             return
         }
-        accounts[index].cookieHeader = cookieHeader
+        accounts[index].cookieHeader = cleanHeader
         accounts[index].updatedAt = Date()
         save()
     }
 
-    /// Merges refreshed cookies (e.g. XSRF-TOKEN, WBPSESS, SUB) returned via Set-Cookie
-    /// without bumping `sessionEpoch` so views stay stable.
+    /// Merges refreshed desktop `.weibo.com` cookies (e.g. XSRF-TOKEN, WBPSESS, SUB) returned via Set-Cookie
+    /// without bumping `sessionEpoch` so views stay stable. Strictly ignores non-`weibo.com` responses
+    /// (such as `m.weibo.cn`) so mobile tokens never corrupt desktop `weibo.com` requests.
     func mergeResponseCookies(from response: HTTPURLResponse, url: URL?) {
-        guard let targetURL = response.url ?? url else {
+        guard let targetURL = response.url ?? url,
+              let host = targetURL.host?.lowercased(),
+              host == "weibo.com" || host.hasSuffix(".weibo.com") else {
             return
         }
         var headerFields: [String: String] = [:]
@@ -142,14 +222,25 @@ final class WeiboAccountStore {
         }
         guard !headerFields.isEmpty else { return }
         let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: targetURL)
-        guard !parsed.isEmpty,
+        mergeWeiboComCookies(parsed)
+    }
+
+    /// Merges `.weibo.com` cookies harvested from WKWebsiteDataStore or HTTP responses into the active account.
+    func mergeWeiboComCookies(_ cookies: [HTTPCookie]) {
+        guard !cookies.isEmpty,
               let uid = activeUid,
               let index = accounts.firstIndex(where: { $0.uid == uid }) else {
             return
         }
 
+        let desktopCookies = cookies.filter { cookie in
+            let dom = cookie.domain.lowercased()
+            return dom == "weibo.com" || dom.hasSuffix(".weibo.com")
+        }
+        guard !desktopCookies.isEmpty else { return }
+
         var cookieMap: [String: String] = [:]
-        for part in accounts[index].cookieHeader.split(separator: ";") {
+        for part in Self.sanitizeWeiboComCookieHeader(accounts[index].cookieHeader).split(separator: ";") {
             let trimmed = part.trimmingCharacters(in: .whitespaces)
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
             let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
@@ -158,10 +249,12 @@ final class WeiboAccountStore {
         }
 
         var changed = false
-        for cookie in parsed {
+        for cookie in desktopCookies {
             let name = cookie.name.trimmingCharacters(in: .whitespaces)
             let value = cookie.value.trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty, !value.isEmpty, value.lowercased() != "deleted" else { continue }
+            if Self.mobileOnlyCookieNames.contains(name.uppercased()) { continue }
+            if name == "XSRF-TOKEN" && Self.isLikelyMobileXsrfToken(value) { continue }
             if cookieMap[name] != value {
                 cookieMap[name] = value
                 changed = true
@@ -214,6 +307,35 @@ final class WeiboAccountStore {
         }
     }
 
+    func syncDesktopCookieHeaderToWKWebView(_ header: String) async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let domains = [".weibo.com", "weibo.com"]
+        let pairs = Self.sanitizeWeiboComCookieHeader(header)
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .compactMap { entry -> (String, String)? in
+                guard let eq = entry.firstIndex(of: "=") else { return nil }
+                let k = String(entry[..<eq]).trimmingCharacters(in: .whitespaces)
+                let v = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                return k.isEmpty ? nil : (k, v)
+            }
+
+        for domain in domains {
+            for (name, value) in pairs {
+                let props: [HTTPCookiePropertyKey: Any] = [
+                    .name: name,
+                    .value: value,
+                    .domain: domain,
+                    .path: "/",
+                    .secure: "TRUE",
+                ]
+                if let cookie = HTTPCookie(properties: props) {
+                    await store.setCookie(cookie)
+                }
+            }
+        }
+    }
+
     func syncCookieHeaderToWKWebView(_ header: String) async {
         let store = WKWebsiteDataStore.default().httpCookieStore
         let domains = [".weibo.com", ".weibo.cn", "weibo.com", "m.weibo.cn"]
@@ -229,6 +351,10 @@ final class WeiboAccountStore {
 
         for domain in domains {
             for (name, value) in pairs {
+                // Never copy desktop XSRF-TOKEN to `.weibo.cn` or mobile-only cookies to `.weibo.com`
+                if domain.contains("weibo.com") && (Self.mobileOnlyCookieNames.contains(name.uppercased()) || (name == "XSRF-TOKEN" && Self.isLikelyMobileXsrfToken(value))) {
+                    continue
+                }
                 let props: [HTTPCookiePropertyKey: Any] = [
                     .name: name,
                     .value: value,
@@ -267,8 +393,19 @@ final class WeiboAccountStore {
     private func load() {
         activeUid = UserDefaults.standard.string(forKey: Self.activeUidKey)
         guard let data = readKeychain() else { return }
-        if let decoded = try? JSONDecoder().decode([SavedAccount].self, from: data) {
+        if var decoded = try? JSONDecoder().decode([SavedAccount].self, from: data) {
+            var sanitizedAny = false
+            for idx in decoded.indices {
+                let cleaned = Self.sanitizeWeiboComCookieHeader(decoded[idx].cookieHeader)
+                if Self.hasAuthenticatedCookie(cleaned) && cleaned != decoded[idx].cookieHeader {
+                    decoded[idx].cookieHeader = cleaned
+                    sanitizedAny = true
+                }
+            }
             accounts = decoded
+            if sanitizedAny {
+                save()
+            }
         }
         if let activeUid, !accounts.contains(where: { $0.uid == activeUid }) {
             self.activeUid = nil

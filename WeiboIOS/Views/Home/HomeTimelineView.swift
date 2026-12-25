@@ -13,6 +13,9 @@ struct HomeTimelineView: View {
     @State private var isLoadingMore = false
     @State private var expandingIds: Set<String> = []
     @State private var loadedChannelKey: String?
+    @State private var refreshedChannelsInSession: Set<String> = []
+    @State private var refreshGeneration: Int = 0
+    @State private var activeRefreshTask: Task<Void, Never>?
 
     @State private var visibleIndex: Int = 1
     @State private var showPositionPill = false
@@ -72,14 +75,14 @@ struct HomeTimelineView: View {
             .sheet(item: $composeTarget) { mode in
                 ComposeView(mode: mode) {
                     coordinator.showToast("发送成功")
-                    Task { await refresh(showToast: false) }
+                    Task { await runCancellationSafeRefresh(showToast: false) }
                 }
             }
             .task(id: "\(coordinator.timelineSelection.cacheKey)-\(accountStore.activeUid ?? "")-\(accountStore.sessionEpoch)") {
                 await loadChannelFromCacheThenRefresh()
             }
             .onChange(of: coordinator.homeRefreshTrigger) { _, _ in
-                Task { await refresh(showToast: false) }
+                Task { await runCancellationSafeRefresh(showToast: false) }
             }
         }
         .environment(\.tabNavigation, navActions)
@@ -88,6 +91,10 @@ struct HomeTimelineView: View {
         }
         .onChange(of: accountStore.sessionEpoch) { _, _ in
             navPath = []
+            refreshedChannelsInSession = []
+            loadedChannelKey = nil
+            activeRefreshTask?.cancel()
+            activeRefreshTask = nil
             coordinator.setNavigationDepth(0, for: .home)
         }
     }
@@ -114,7 +121,7 @@ struct HomeTimelineView: View {
                                     .font(.system(size: 14))
                                     .foregroundStyle(AppPalette.secondaryText(colorScheme))
                                 Button("重新加载") {
-                                    Task { await refresh(showToast: true) }
+                                    Task { await runCancellationSafeRefresh(showToast: true) }
                                 }
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(.white)
@@ -175,7 +182,7 @@ struct HomeTimelineView: View {
                 }
                 .background(AppPalette.background(colorScheme))
                 .refreshable {
-                    await refresh(showToast: true)
+                    await runCancellationSafeRefresh(showToast: true)
                     if theme.refreshReturnToTop {
                         withAnimation(.easeOut(duration: 0.25)) {
                             proxy.scrollTo("feed_top_anchor", anchor: .top)
@@ -183,8 +190,12 @@ struct HomeTimelineView: View {
                     }
                 }
                 .onChange(of: coordinator.homeScrollToTopTrigger) { _, _ in
-                    withAnimation(.easeOut(duration: 0.28)) {
-                        proxy.scrollTo("feed_top_anchor", anchor: .top)
+                    if visibleIndex <= 2 && !isLoading {
+                        Task { await runCancellationSafeRefresh(showToast: true) }
+                    } else {
+                        withAnimation(.easeOut(duration: 0.28)) {
+                            proxy.scrollTo("feed_top_anchor", anchor: .top)
+                        }
                     }
                 }
 
@@ -249,51 +260,154 @@ struct HomeTimelineView: View {
         let selection = coordinator.timelineSelection
         let channelKey = "\(selection.cacheKey)-\(uid)-\(accountStore.sessionEpoch)"
         if loadedChannelKey == channelKey && !items.isEmpty {
+            if !refreshedChannelsInSession.contains(channelKey) && !isLoading {
+                await runCancellationSafeRefresh(showToast: false)
+            }
             return
         }
         loadedChannelKey = channelKey
+        visibleIndex = 1
         if let cached = TimelineCacheStore.shared.read(uid: uid, selection: selection), !cached.items.isEmpty {
             items = cached.items
             nextCursor = cached.nextCursor
             isLoading = false
-            // Refresh custom groups silently in background without jarring the cached feed
+            // Refresh custom groups silently, AND fetch fresh timeline once per session
+            // so cached channels like 最新微博 / 原创 always pull new posts automatically.
             Task { await coordinator.refreshGroupsIfNeeded(client: holder.client, uid: uid) }
+            if !refreshedChannelsInSession.contains(channelKey) {
+                await runCancellationSafeRefresh(showToast: false)
+            }
             return
         }
         // No cache for this channel: keep canvas clean and show top loading spinner immediately
         items = []
         nextCursor = nil
-        await refresh(showToast: false)
+        await runCancellationSafeRefresh(showToast: false)
         Task { await coordinator.refreshGroupsIfNeeded(client: holder.client, uid: uid) }
     }
 
-    private func refresh(showToast: Bool) async {
+    /// Wraps refresh in an unstructured task so SwiftUI's `.refreshable` gesture cancellation
+    /// (e.g. slight scroll movement on release) does not abort an in-flight timeline fetch.
+    private func runCancellationSafeRefresh(showToast: Bool) async {
+        activeRefreshTask?.cancel()
+        refreshGeneration += 1
+        let gen = refreshGeneration
+        let task = Task { @MainActor in
+            await refresh(showToast: showToast, generation: gen)
+        }
+        activeRefreshTask = task
+        await task.value
+    }
+
+    private func isChronologicalSelection(_ selection: TimelineSelection) -> Bool {
+        switch selection {
+        case .customGroup:
+            return true
+        case .builtIn(let kind):
+            switch kind {
+            case .following, .original, .friendsCircle, .specialFollowing:
+                return true
+            case .hot, .favorites, .liked:
+                return false
+            }
+        }
+    }
+
+    private func mergeRefreshedItems(existing: [FeedItem], incoming: [FeedItem], chronological: Bool) -> [FeedItem] {
+        guard !existing.isEmpty else { return incoming }
+        guard !incoming.isEmpty else { return existing }
+
+        // Preserve any already-expanded long-text body when refreshing the same status
+        var existingById: [String: FeedItem] = [:]
+        existingById.reserveCapacity(existing.count)
+        for old in existing {
+            existingById[old.id] = old
+        }
+
+        let upgradedIncoming: [FeedItem] = incoming.map { fresh in
+            if let old = existingById[fresh.id],
+               (fresh.requiresLongTextFetch || fresh.isLongText),
+               !old.requiresLongTextFetch, !old.isLongText, !old.text.isEmpty,
+               fresh.editCount <= old.editCount {
+                return fresh.updatingText(old.text, isLongText: false, requiresFetch: false)
+            }
+            return fresh
+        }
+
+        var seen: Set<String> = []
+        var merged: [FeedItem] = []
+        merged.reserveCapacity(upgradedIncoming.count + existing.count)
+
+        for item in upgradedIncoming {
+            if seen.insert(item.id).inserted {
+                merged.append(item)
+            }
+        }
+        for old in existing {
+            if seen.insert(old.id).inserted {
+                merged.append(old)
+            }
+        }
+
+        if chronological {
+            merged = TimeUtils.sortFeedTimelineItems(merged)
+        }
+        // Keep memory bounded while retaining reasonable history across refreshes
+        if merged.count > 160 {
+            merged = Array(merged.prefix(160))
+        }
+        return merged
+    }
+
+    private func refresh(showToast: Bool, generation: Int? = nil) async {
         guard accountStore.isLoggedIn, let uid = accountStore.activeUid else { return }
         let selection = coordinator.timelineSelection
+        let channelKey = "\(selection.cacheKey)-\(uid)-\(accountStore.sessionEpoch)"
+        let expectedGen = generation ?? {
+            refreshGeneration += 1
+            return refreshGeneration
+        }()
         isLoading = true
         do {
-            let oldIds = Set(items.map(\.id))
+            let oldItems = items
+            let oldIds = Set(oldItems.map(\.id))
             let page = try await holder.client.loadTimeline(selection: selection, cursor: nil)
-            guard coordinator.timelineSelection == selection else {
-                isLoading = false
+            guard coordinator.timelineSelection == selection, expectedGen == refreshGeneration else {
+                if expectedGen == refreshGeneration { isLoading = false }
                 return
             }
-            let normalizedItems = page.items.map { $0.normalizedForDisplay() }
-            if !normalizedItems.isEmpty || items.isEmpty {
-                items = normalizedItems
-                nextCursor = page.nextCursor
-            }
-            if !normalizedItems.isEmpty {
-                let normalizedPage = TimelinePage(items: normalizedItems, nextCursor: page.nextCursor)
-                TimelineCacheStore.shared.write(normalizedPage, uid: uid, selection: selection)
-            }
-            if showToast {
-                let newCount = normalizedItems.filter { !oldIds.contains($0.id) }.count
-                coordinator.showToast(newCount > 0 ? "更新了 \(newCount) 条新微博" : "已是最新内容")
+            let chronological = isChronologicalSelection(selection)
+            let normalized = page.items.map { $0.normalizedForDisplay() }
+            let incoming = chronological ? TimeUtils.sortFeedTimelineItems(normalized) : normalized
+
+            if !incoming.isEmpty {
+                let newCount = incoming.filter { !oldIds.contains($0.id) }.count
+                let mergedItems = mergeRefreshedItems(existing: oldItems, incoming: incoming, chronological: chronological)
+                items = mergedItems
+                if let fetchedCursor = page.nextCursor, !fetchedCursor.isEmpty {
+                    nextCursor = fetchedCursor
+                } else if nextCursor == nil {
+                    nextCursor = mergedItems.last?.id
+                }
+                refreshedChannelsInSession.insert(channelKey)
+                let cachePage = TimelinePage(items: Array(mergedItems.prefix(60)), nextCursor: nextCursor)
+                TimelineCacheStore.shared.write(cachePage, uid: uid, selection: selection)
+                if showToast {
+                    coordinator.showToast(newCount > 0 ? "更新了 \(newCount) 条新微博" : "已是最新内容")
+                }
+            } else {
+                // Never pretend an empty server response means "已是最新内容" when stale items are on screen
+                if oldItems.isEmpty {
+                    items = []
+                    nextCursor = nil
+                }
+                if showToast {
+                    coordinator.showToast("未获取到新微博，请稍后重试")
+                }
             }
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                isLoading = false
+                if expectedGen == refreshGeneration { isLoading = false }
                 return
             }
             let msg = UserFriendlyMessages.sanitizeError(error, fallback: "刷新失败，请稍后重试")
@@ -301,7 +415,9 @@ struct HomeTimelineView: View {
                 coordinator.showToast(msg, isLoggedIn: accountStore.isLoggedIn)
             }
         }
-        isLoading = false
+        if expectedGen == refreshGeneration {
+            isLoading = false
+        }
     }
 
     private func loadMore() async {
