@@ -5,6 +5,7 @@ struct FeedCardView: View {
     let item: FeedItem
     var showAuthorRow: Bool = true
     var showActions: Bool = true
+    var isCardStyle: Bool = true
     var isCurrentUserPost: Bool = false
     var isExpandingLongText: Bool = false
 
@@ -28,7 +29,7 @@ struct FeedCardView: View {
     var onCopyText: ((String) -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             // Optional visibility pill (e.g. 好友圈 / 仅自己可见)
             if showAuthorRow, let visibility = item.visibility, visibility != .public {
                 HStack(spacing: 4) {
@@ -165,19 +166,22 @@ struct FeedCardView: View {
             }
 
             if let media = item.media {
-                VideoThumbnailCard(media: media) {
-                    onPlayVideo?(media)
-                }
+                InlineVideoPlayerCard(
+                    media: media,
+                    playbackId: "post-\(item.id)-\(media.id)",
+                    statusIdForRefresh: item.statusId.isEmpty ? item.id : item.statusId,
+                    onOpenFullscreen: { resolved in onPlayVideo?(resolved) }
+                )
             }
 
             // Quoted / Retweeted Status Card (Original Rounded Light-Gray Block)
             if let rt = item.retweetedStatus {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
                     RichTextView(
                         text: rt.text,
                         urlEntities: rt.urlEntities,
                         fontSize: max(14, theme.bodyFontSize - 0.5),
-                        lineSpacing: max(3, theme.bodyLineSpacing - 0.5),
+                        lineSpacing: max(3.5, theme.bodyLineSpacing - 0.5),
                         leadingAuthorName: rt.authorName,
                         showExpandSuffix: rt.requiresLongTextFetch,
                         onTapTopic: onTapTopic,
@@ -197,20 +201,23 @@ struct FeedCardView: View {
                     }
 
                     if let media = rt.media {
-                        VideoThumbnailCard(media: media) {
-                            onPlayVideo?(media)
-                        }
+                        InlineVideoPlayerCard(
+                            media: media,
+                            playbackId: "rt-\(item.id)-\(rt.id)-\(media.id)",
+                            statusIdForRefresh: rt.statusId.isEmpty ? rt.id : rt.statusId,
+                            onOpenFullscreen: { resolved in onPlayVideo?(resolved) }
+                        )
                     }
 
                     if let loc = rt.locationName, !loc.isEmpty {
                         FeedLocationCapsule(name: loc)
                     }
                 }
-                .padding(10)
+                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     AppPalette.quotedBackground(colorScheme),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -236,11 +243,13 @@ struct FeedCardView: View {
                 .padding(.top, 2)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, showAuthorRow ? 11 : 4)
-        .padding(.bottom, showActions ? 8 : 11)
+        .padding(.horizontal, isCardStyle ? 16 : 14)
+        .padding(.top, showAuthorRow ? 14 : 6)
+        .padding(.bottom, showActions ? 10 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppPalette.surface(colorScheme))
+        .clipShape(RoundedRectangle(cornerRadius: isCardStyle ? 12 : 0, style: .continuous))
+        .padding(.horizontal, isCardStyle ? 10 : 0)
         .contentShape(Rectangle())
         .onTapGesture {
             onOpenDetail?(item)
@@ -375,11 +384,11 @@ struct ImageGridView: View {
         if images.count == 1, let first = images.first {
             let ratio = max(first.preferredAspectRatio, 0.75)
             WeiboRemoteImage(
-                urlString: first.displayUrl(for: quality),
-                fallbackUrlString: first.thumbnailUrl,
+                urlString: first.displayUrl(for: quality, isSingleImage: true),
+                fallbackUrlString: first.fallbackDisplayUrl(for: quality),
                 contentMode: .fill
             )
-            .frame(maxWidth: 255, maxHeight: 300)
+            .frame(maxWidth: 240, maxHeight: 280)
             .aspectRatio(ratio, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .bottomTrailing) {
@@ -388,14 +397,14 @@ struct ImageGridView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .onTapGesture { onTap(0) }
         } else {
-            LazyVGrid(columns: columns, spacing: 5) {
+            LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(Array(images.prefix(9).enumerated()), id: \.offset) { index, image in
                     Color.clear
                         .aspectRatio(1, contentMode: .fit)
                         .overlay {
                             WeiboRemoteImage(
-                                urlString: image.displayUrl(for: quality),
-                                fallbackUrlString: image.thumbnailUrl,
+                                urlString: image.displayUrl(for: quality, isSingleImage: false),
+                                fallbackUrlString: image.fallbackDisplayUrl(for: quality),
                                 contentMode: .fill
                             )
                         }
@@ -407,7 +416,7 @@ struct ImageGridView: View {
                         .onTapGesture { onTap(index) }
                 }
             }
-            .frame(maxWidth: images.count == 4 ? 255 : .infinity, alignment: .leading)
+            .frame(maxWidth: images.count == 4 ? 240 : .infinity, alignment: .leading)
         }
     }
 
@@ -430,51 +439,5 @@ struct ImageGridView: View {
                 .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
                 .padding(5)
         }
-    }
-}
-
-// MARK: - Original Clean Video Thumbnail Card (Top-Right "点击播放 1:46", No Giant Center Overlay)
-
-struct VideoThumbnailCard: View {
-    let media: FeedMedia
-    let onTap: () -> Void
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.opacity(0.88)
-
-            if let cover = media.coverUrl {
-                WeiboRemoteImage(urlString: cover, contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            }
-
-            // Subtle top-right gradient for text legibility without obstructing center frame
-            LinearGradient(
-                colors: [.black.opacity(0.36), .clear, .black.opacity(0.28)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            // Original clean top-right play hint ("点击播放 1:46" or "直播中")
-            HStack(spacing: 4) {
-                if media.type == .live && media.liveStatus == 1 {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 6, height: 6)
-                }
-                Text(media.playHintLabel)
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.45), radius: 3, x: 0, y: 1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 215)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onTapGesture(perform: onTap)
     }
 }

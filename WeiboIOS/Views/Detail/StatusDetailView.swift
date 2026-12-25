@@ -71,6 +71,7 @@ struct StatusDetailView: View {
                                     item: item,
                                     showAuthorRow: false,
                                     showActions: false,
+                                    isCardStyle: false,
                                     isCurrentUserPost: item.authorId == accountStore.activeUid,
                                     onOpenDetail: { target in
                                         if target.id != item.id { nestedDetailItem = target }

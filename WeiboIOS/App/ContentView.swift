@@ -74,6 +74,7 @@ struct ContentView: View {
                     if tab == .home && coordinator.selectedTab == .home {
                         coordinator.homeScrollToTopTrigger += 1
                     } else {
+                        InlineVideoPlaybackManager.shared.stopAll()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             coordinator.selectedTab = tab
                         }

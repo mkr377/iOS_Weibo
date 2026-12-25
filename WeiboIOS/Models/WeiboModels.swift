@@ -220,13 +220,49 @@ struct FeedImage: Identifiable, Codable, Hashable, Sendable {
         return min(max(CGFloat(w) / CGFloat(h), 0.55), 2.0)
     }
 
-    func displayUrl(for quality: FeedThumbnailQuality) -> String {
+    func displayUrl(for quality: FeedThumbnailQuality, isSingleImage: Bool = false) -> String {
         switch quality {
         case .high:
             return largeUrl.isEmpty ? thumbnailUrl : largeUrl
-        case .standard, .saver:
-            return thumbnailUrl.isEmpty ? largeUrl : thumbnailUrl
+        case .standard:
+            let base = largeUrl.isEmpty ? thumbnailUrl : largeUrl
+            let targetVariant = isSingleImage ? "mw1024" : "mw690"
+            return Self.withSinaimgVariant(base, variant: targetVariant)
+        case .saver:
+            let base = thumbnailUrl.isEmpty ? largeUrl : thumbnailUrl
+            return Self.upgradeUltraLowRes(base)
         }
+    }
+
+    func fallbackDisplayUrl(for quality: FeedThumbnailQuality) -> String {
+        switch quality {
+        case .high:
+            return thumbnailUrl.isEmpty ? largeUrl : thumbnailUrl
+        case .standard:
+            return largeUrl.isEmpty ? thumbnailUrl : largeUrl
+        case .saver:
+            return largeUrl.isEmpty ? thumbnailUrl : largeUrl
+        }
+    }
+
+    static func withSinaimgVariant(_ url: String, variant: String) -> String {
+        guard url.localizedCaseInsensitiveContains("sinaimg.cn") else { return url }
+        let pattern = #"/(?:large|mw2000|woriginal|original|bmiddle|orj360|orj480|orj960|mw690|mw1024|thumbnail|thumb(?:180|300|150)?|small|wap360)/"#
+        return url.replacingOccurrences(
+            of: pattern,
+            with: "/\(variant)/",
+            options: [.regularExpression, .caseInsensitive]
+        )
+    }
+
+    private static func upgradeUltraLowRes(_ url: String) -> String {
+        guard url.localizedCaseInsensitiveContains("sinaimg.cn") else { return url }
+        let lowPattern = #"/(?:orj360|thumbnail|thumb(?:180|300|150)?|small|wap360)/"#
+        return url.replacingOccurrences(
+            of: lowPattern,
+            with: "/bmiddle/",
+            options: [.regularExpression, .caseInsensitive]
+        )
     }
 }
 
@@ -248,6 +284,80 @@ struct FeedMedia: Identifiable, Codable, Hashable, Sendable {
     let replayUrl: String?
     let coverWidth: Int?
     let coverHeight: Int?
+    let fallbackUrls: [String]
+
+    init(
+        type: MediaType,
+        title: String,
+        coverUrl: String?,
+        streamUrl: String,
+        downloadUrl: String?,
+        durationSeconds: Int?,
+        liveStatus: Int?,
+        replayUrl: String?,
+        coverWidth: Int?,
+        coverHeight: Int?,
+        fallbackUrls: [String] = []
+    ) {
+        self.type = type
+        self.title = title
+        self.coverUrl = coverUrl
+        self.streamUrl = streamUrl
+        self.downloadUrl = downloadUrl
+        self.durationSeconds = durationSeconds
+        self.liveStatus = liveStatus
+        self.replayUrl = replayUrl
+        self.coverWidth = coverWidth
+        self.coverHeight = coverHeight
+        self.fallbackUrls = fallbackUrls
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case title
+        case coverUrl
+        case streamUrl
+        case downloadUrl
+        case durationSeconds
+        case liveStatus
+        case replayUrl
+        case coverWidth
+        case coverHeight
+        case fallbackUrls
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(MediaType.self, forKey: .type)
+        title = try container.decode(String.self, forKey: .title)
+        coverUrl = try container.decodeIfPresent(String.self, forKey: .coverUrl)
+        streamUrl = try container.decode(String.self, forKey: .streamUrl)
+        downloadUrl = try container.decodeIfPresent(String.self, forKey: .downloadUrl)
+        durationSeconds = try container.decodeIfPresent(Int.self, forKey: .durationSeconds)
+        liveStatus = try container.decodeIfPresent(Int.self, forKey: .liveStatus)
+        replayUrl = try container.decodeIfPresent(String.self, forKey: .replayUrl)
+        coverWidth = try container.decodeIfPresent(Int.self, forKey: .coverWidth)
+        coverHeight = try container.decodeIfPresent(Int.self, forKey: .coverHeight)
+        fallbackUrls = try container.decodeIfPresent([String].self, forKey: .fallbackUrls) ?? []
+    }
+
+    var playbackCandidateUrls: [String] {
+        var candidates: [String] = []
+        func appendUnique(_ raw: String?) {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+            if !candidates.contains(raw) {
+                candidates.append(raw)
+            }
+        }
+        appendUnique(resolvedPlaybackUrl)
+        appendUnique(streamUrl)
+        appendUnique(downloadUrl)
+        appendUnique(replayUrl)
+        for u in fallbackUrls {
+            appendUnique(u)
+        }
+        return candidates
+    }
 
     var resolvedPlaybackUrl: String? {
         if type != .live {

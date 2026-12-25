@@ -221,9 +221,9 @@ final class ThemeSettings {
             self.selectedSwatchId = "wine_red"
         }
         let size = defaults.double(forKey: "body_font_size")
-        self.bodyFontSize = size >= 12 ? size : 16.0
+        self.bodyFontSize = size >= 12 ? size : 15.5
         let spacing = defaults.double(forKey: "body_line_spacing")
-        self.bodyLineSpacing = spacing >= 1 ? spacing : 4.5
+        self.bodyLineSpacing = spacing >= 1 ? spacing : 5.0
         let rawQuality = defaults.string(forKey: "thumbnail_quality") ?? FeedThumbnailQuality.standard.rawValue
         self.thumbnailQuality = FeedThumbnailQuality(rawValue: rawQuality) ?? .standard
         self.autoHideTabBar = defaults.object(forKey: "auto_hide_tab_bar") as? Bool ?? false

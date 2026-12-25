@@ -72,7 +72,7 @@ struct HomeTimelineView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .trailing) {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(spacing: 10) {
                         Color.clear
                             .frame(height: 1)
                             .id("feed_top_anchor")
@@ -84,14 +84,36 @@ struct HomeTimelineView: View {
                                 .tint(theme.accentColor)
                                 .padding(.top, 28)
                                 .frame(maxWidth: .infinity)
+                        } else if items.isEmpty {
+                            VStack(spacing: 12) {
+                                Text("暂无内容")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                                Button("重新加载") {
+                                    Task { await refresh(showToast: true) }
+                                }
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(theme.accentColor, in: Capsule())
+                            }
+                            .padding(.top, 64)
+                            .frame(maxWidth: .infinity)
                         } else {
                             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                                 FeedCardView(
                                     item: item,
                                     isCurrentUserPost: item.authorId == accountStore.activeUid,
                                     isExpandingLongText: expandingIds.contains(item.id),
-                                    onOpenDetail: { detailItem = $0 },
-                                    onOpenProfile: { profileUid = $0 },
+                                    onOpenDetail: {
+                                        InlineVideoPlaybackManager.shared.stopAll()
+                                        detailItem = $0
+                                    },
+                                    onOpenProfile: {
+                                        InlineVideoPlaybackManager.shared.stopAll()
+                                        profileUid = $0
+                                    },
                                     onTapTopic: { coordinator.openTopicSearch($0) },
                                     onTapMention: { name in coordinator.openTopicSearch(name) },
                                     onExpandLongText: { target in Task { await expandLongText(target) } },
@@ -118,6 +140,7 @@ struct HomeTimelineView: View {
                             }
                         }
                     }
+                    .padding(.top, 6)
                     .padding(.bottom, 92)
                 }
                 .background(AppPalette.background(colorScheme))
@@ -223,7 +246,9 @@ struct HomeTimelineView: View {
             let page = try await holder.client.loadTimeline(selection: selection, cursor: nil)
             items = page.items
             nextCursor = page.nextCursor
-            TimelineCacheStore.shared.write(page, uid: uid, selection: selection)
+            if !page.items.isEmpty {
+                TimelineCacheStore.shared.write(page, uid: uid, selection: selection)
+            }
             if showToast {
                 let newCount = page.items.filter { !oldIds.contains($0.id) }.count
                 coordinator.showToast(newCount > 0 ? "更新了 \(newCount) 条新微博" : "已是最新内容")

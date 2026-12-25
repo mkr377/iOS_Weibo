@@ -216,10 +216,23 @@ enum WeiboJsonParser {
         "1", "5", "9", "10", "20", "8888", "system", "sys", "smart", "recommend", "channel"
     ]
 
-    static func parseTimelineGroups(_ raw: String) -> (groups: [TimelineGroup], specialFollowGid: String?) {
-        guard let root = jsonObject(from: raw) else { return ([], nil) }
+    struct ParsedTimelineGroups {
+        let groups: [TimelineGroup]
+        let specialFollowGid: String?
+        let latestTimelineGid: String?
+        let allFollowingGid: String?
+    }
+
+    static func parseTimelineGroups(_ raw: String) -> ParsedTimelineGroups {
+        guard let root = jsonObject(from: raw) else {
+            return ParsedTimelineGroups(groups: [], specialFollowGid: nil, latestTimelineGid: nil, allFollowingGid: nil)
+        }
         var specialGid: String?
-        findSpecialFollowGid(in: root, result: &specialGid)
+        var latestGid: String?
+        var allFollowingGid: String?
+        findNamedGroupGid(in: root, targetNames: ["特别关注"], result: &specialGid)
+        findNamedGroupGid(in: root, targetNames: ["最新微博"], result: &latestGid)
+        findNamedGroupGid(in: root, targetNames: ["全部关注"], result: &allFollowingGid)
 
         var collected: [TimelineGroup] = []
         var seenIds: Set<String> = []
@@ -234,7 +247,12 @@ enum WeiboJsonParser {
                 let list = (section["group"] as? [[String: Any]]) ?? (section["lists"] as? [[String: Any]]) ?? []
                 collectCustomGroups(from: list, into: &collected, seenIds: &seenIds)
             }
-            return (collected, specialGid)
+            return ParsedTimelineGroups(
+                groups: collected,
+                specialFollowGid: specialGid,
+                latestTimelineGid: latestGid,
+                allFollowingGid: allFollowingGid
+            )
         }
 
         let data = root["data"] as? [String: Any]
@@ -247,27 +265,35 @@ enum WeiboJsonParser {
             ?? topGroups
             ?? []
         collectCustomGroups(from: candidates, into: &collected, seenIds: &seenIds)
-        return (collected, specialGid)
+        return ParsedTimelineGroups(
+            groups: collected,
+            specialFollowGid: specialGid,
+            latestTimelineGid: latestGid,
+            allFollowingGid: allFollowingGid
+        )
     }
 
-    private static func findSpecialFollowGid(in node: Any, result: inout String?) {
+    private static func findNamedGroupGid(in node: Any, targetNames: Set<String>, result: inout String?) {
         if result != nil { return }
         if let dict = node as? [String: Any] {
             let titles = [stringValue(dict["title"]), stringValue(dict["name"]), stringValue(dict["name_cn"])]
                 .compactMap { $0?.trimmingCharacters(in: .whitespaces) }
-            if titles.contains("特别关注") {
-                if let gid = stringValue(dict["gid"]) ?? stringValue(dict["group_id"]) ?? stringValue(dict["id"]),
+            if titles.contains(where: { targetNames.contains($0) }) {
+                if let gid = stringValue(dict["gid"])
+                    ?? stringValue(dict["list_id"])
+                    ?? stringValue(dict["group_id"])
+                    ?? stringValue(dict["id"]),
                    gid != "0" {
                     result = gid
                     return
                 }
             }
             for (_, v) in dict {
-                findSpecialFollowGid(in: v, result: &result)
+                findNamedGroupGid(in: v, targetNames: targetNames, result: &result)
             }
         } else if let arr = node as? [Any] {
             for item in arr {
-                findSpecialFollowGid(in: item, result: &result)
+                findNamedGroupGid(in: item, targetNames: targetNames, result: &result)
             }
         }
     }
@@ -316,19 +342,35 @@ enum WeiboJsonParser {
         guard let root = jsonObject(from: raw) else {
             return TimelinePage(items: [], nextCursor: nil)
         }
-        let statuses = (root["statuses"] as? [[String: Any]])
-            ?? ((root["data"] as? [String: Any])?["statuses"] as? [[String: Any]])
-            ?? ((root["data"] as? [String: Any])?["list"] as? [[String: Any]])
-            ?? []
-        let items = statuses.compactMap { parseFeedItem($0) }
         let data = root["data"] as? [String: Any]
+        let statuses = (root["statuses"] as? [[String: Any]])
+            ?? (data?["statuses"] as? [[String: Any]])
+            ?? (data?["list"] as? [[String: Any]])
+            ?? (root["list"] as? [[String: Any]])
+            ?? []
+        let items = statuses.compactMap { entry -> FeedItem? in
+            let status = (entry["mblog"] as? [String: Any]) ?? entry
+            if looksLikeAd(status) { return nil }
+            return parseFeedItem(status)
+        }
         let rawCursor = stringValue(root["max_id_str"])
             ?? stringValue(root["max_id"])
             ?? stringValue(data?["max_id_str"])
             ?? stringValue(data?["max_id"])
+            ?? stringValue(data?["next_cursor"])
             ?? items.last?.id
         let nextCursor = (rawCursor == "0" || rawCursor?.isEmpty == true) ? nil : rawCursor
         return TimelinePage(items: items, nextCursor: nextCursor)
+    }
+
+    private static func looksLikeAd(_ status: [String: Any]) -> Bool {
+        if (intValue(status["mblogtype"]) ?? 0) == 1 { return true }
+        if (intValue(status["ad_state"]) ?? 0) == 1 { return true }
+        if let promotion = status["promotion"] as? [String: Any],
+           stringValue(promotion["type"])?.lowercased() == "ad" {
+            return true
+        }
+        return false
     }
 
     static func parsePersonalFeed(_ raw: String, page: Int) -> TimelinePage {
@@ -431,16 +473,30 @@ enum WeiboJsonParser {
         let liked = boolValue(status["favorited_like"]) || (intValue(status["attitudes_status"]) ?? 0) > 0
         let favorited = boolValue(status["favorited"])
 
-        let images = parseImages(from: status)
-        let medias = parseMedias(from: status)
-        let urlEntities = parseUrlEntities(from: status)
+        let retweetedDict = status["retweeted_status"] as? [String: Any]
+        let mediaBelongsToRetweeted = retweetedDict.map { shouldAttachMediaToRetweeted(outer: status, retweeted: $0) } ?? false
 
         let retweeted: FeedItem?
-        if let rt = status["retweeted_status"] as? [String: Any] {
+        if var rt = retweetedDict {
+            if mediaBelongsToRetweeted && rt["page_info"] == nil, let outerPageInfo = status["page_info"] {
+                rt["page_info"] = outerPageInfo
+            }
             retweeted = parseFeedItem(rt)
         } else {
             retweeted = nil
         }
+
+        let images = mediaBelongsToRetweeted ? [] : parseImages(from: status)
+        let rawMedias = mediaBelongsToRetweeted ? [] : parseMedias(from: status)
+        // Desktop repost payloads frequently duplicate the original post's video page_info
+        // on the outer status. Keep the video only on the quoted original post.
+        let medias: [FeedMedia]
+        if mediaBelongsToRetweeted || (retweeted != nil && !(retweeted?.medias.isEmpty ?? true) && !rawMedias.isEmpty) {
+            medias = []
+        } else {
+            medias = rawMedias
+        }
+        let urlEntities = parseUrlEntities(from: status)
 
         let editCount = intValue(status["edit_count"]) ?? 0
         let isEdited = editCount > 0 || boolValue(status["is_edit"]) || boolValue(status["edited"])
@@ -551,70 +607,249 @@ enum WeiboJsonParser {
         return []
     }
 
+    private static func shouldAttachMediaToRetweeted(outer: [String: Any], retweeted: [String: Any]) -> Bool {
+        let rtId = stringValue(retweeted["idstr"]) ?? stringValue(retweeted["mid"]) ?? stringValue(retweeted["id"]) ?? ""
+        guard !rtId.isEmpty else { return false }
+
+        if let pageInfo = outer["page_info"] as? [String: Any] {
+            let mediaInfo = pageInfo["media_info"] as? [String: Any]
+            let mediaAuthorMid = stringValue(mediaInfo?["author_mid"]) ?? stringValue(pageInfo["author_mid"])
+            if let mediaAuthorMid, !mediaAuthorMid.isEmpty, mediaAuthorMid == rtId {
+                return true
+            }
+        }
+        if let analysisExtra = stringValue(outer["analysis_extra"]),
+           let range = analysisExtra.range(of: #"mblog_rt_mid:([^|]+)"#, options: .regularExpression) {
+            let matched = String(analysisExtra[range]).replacingOccurrences(of: "mblog_rt_mid:", with: "")
+            if matched == rtId {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func parseMedias(from status: [String: Any]) -> [FeedMedia] {
-        guard let pageInfo = status["page_info"] as? [String: Any] else { return [] }
+        let mixVideos = parseMixVideos(from: status)
+        if !mixVideos.isEmpty {
+            return mixVideos
+        }
+        if let single = parsePageInfoMedia(from: status) {
+            return [single]
+        }
+        return []
+    }
+
+    private static func parseMixVideos(from status: [String: Any]) -> [FeedMedia] {
+        guard let mixInfo = status["mix_media_info"] as? [String: Any],
+              let items = mixInfo["items"] as? [[String: Any]] else {
+            return []
+        }
+        var result: [FeedMedia] = []
+        for item in items {
+            guard stringValue(item["type"])?.lowercased() == "video",
+                  let data = item["data"] as? [String: Any],
+                  let mediaInfo = data["media_info"] as? [String: Any] else {
+                continue
+            }
+            let candidates = collectProgressiveVideoCandidates(from: mediaInfo)
+            guard let primary = candidates.first else { continue }
+            let coverUrl = normalizeUrl(
+                stringValue(data["page_pic"])
+                    ?? stringValue((data["page_pic"] as? [String: Any])?["url"])
+                    ?? stringValue(((mediaInfo["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any])?["url"])
+            )
+            let bigPic = (mediaInfo["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any]
+            result.append(FeedMedia(
+                type: .video,
+                title: stringValue(mediaInfo["video_title"]) ?? stringValue(data["content1"]) ?? "微博视频",
+                coverUrl: coverUrl,
+                streamUrl: primary,
+                downloadUrl: primary.contains(".m3u8") ? nil : primary,
+                durationSeconds: parseMediaDuration(data, mediaInfo),
+                liveStatus: nil,
+                replayUrl: nil,
+                coverWidth: intValue(bigPic?["width"]),
+                coverHeight: intValue(bigPic?["height"]),
+                fallbackUrls: Array(candidates.dropFirst())
+            ))
+        }
+        return result
+    }
+
+    private static func parsePageInfoMedia(from status: [String: Any]) -> FeedMedia? {
+        guard let pageInfo = status["page_info"] as? [String: Any] else { return nil }
         let objectType = stringValue(pageInfo["object_type"])?.lowercased() ?? ""
         let pageType = stringValue(pageInfo["type"])?.lowercased() ?? ""
 
         guard objectType == "video" || objectType == "live" || pageType == "11" || pageType == "video" else {
-            return []
+            return nil
         }
 
         let mediaInfo = pageInfo["media_info"] as? [String: Any]
-        let playbackList = mediaInfo?["playback_list"] as? [[String: Any]]
-
-        var streamUrl: String?
-        if let list = playbackList {
-            let mp4Items = list.compactMap { entry -> (Int, String)? in
-                guard let playInfo = entry["play_info"] as? [String: Any],
-                      let url = normalizeUrl(stringValue(playInfo["url"])) else { return nil }
-                let mime = stringValue(playInfo["mime"])?.lowercased() ?? ""
-                let quality = intValue(playInfo["quality_index"]) ?? 0
-                let bonus = mime.contains("mp4") ? 1000 : 0
-                return (bonus + quality, url)
-            }
-            streamUrl = mp4Items.max { $0.0 < $1.0 }?.1
-        }
-
-        if streamUrl == nil {
-            streamUrl = normalizeUrl(
-                stringValue(mediaInfo?["mp4_720p_mp4"])
-                    ?? stringValue(mediaInfo?["mp4_hd_url"])
-                    ?? stringValue(mediaInfo?["mp4_sd_url"])
-                    ?? stringValue(mediaInfo?["stream_url_hd"])
-                    ?? stringValue(mediaInfo?["stream_url"])
-                    ?? stringValue(mediaInfo?["h5_url"])
-            )
-        }
-
-        let replayUrl = normalizeUrl(stringValue(mediaInfo?["replay_hd"]) ?? stringValue(mediaInfo?["replay_ld"]))
-        let finalStream = streamUrl ?? replayUrl ?? ""
-        guard !finalStream.isEmpty else { return [] }
+        let liveStatus = intValue(mediaInfo?["live_status"])
+        let isLive = objectType == "live" || liveStatus != nil
 
         let coverUrl = normalizeUrl(
             stringValue(pageInfo["page_pic"])
                 ?? stringValue((pageInfo["page_pic"] as? [String: Any])?["url"])
+                ?? stringValue(((mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any])?["url"])
+                ?? stringValue((mediaInfo?["subscribe"] as? [String: Any])?["cover"])
         )
-        let title = stringValue(pageInfo["content1"]) ?? stringValue(pageInfo["page_title"]) ?? "微博视频"
-        let duration = intValue(mediaInfo?["duration"])
-        let liveStatus = intValue(mediaInfo?["live_status"])
-        let isLive = objectType == "live" || liveStatus != nil
+        let title = stringValue(mediaInfo?["video_title"])
+            ?? stringValue(pageInfo["content1"])
+            ?? stringValue(pageInfo["page_title"])
+            ?? (isLive ? "微博直播" : "微博视频")
+        let duration = parseMediaDuration(pageInfo, mediaInfo)
+        let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any]
 
-        let bigPic = mediaInfo?["big_pic_info"] as? [String: Any]
-        let picBig = bigPic?["pic_big"] as? [String: Any]
+        if isLive {
+            let liveStream = normalizeUrl(stringValue(mediaInfo?["live_ld"]) ?? stringValue(mediaInfo?["stream_url"]))
+            let replayUrl = normalizeUrl(stringValue(mediaInfo?["replay_hd"]) ?? stringValue(mediaInfo?["replay_ld"]))
+            let finalStream = liveStream ?? replayUrl ?? ""
+            guard !finalStream.isEmpty else { return nil }
+            return FeedMedia(
+                type: .live,
+                title: title,
+                coverUrl: coverUrl,
+                streamUrl: finalStream,
+                downloadUrl: nil,
+                durationSeconds: liveStatus == 3 ? duration : nil,
+                liveStatus: liveStatus,
+                replayUrl: replayUrl,
+                coverWidth: intValue(bigPic?["width"]),
+                coverHeight: intValue(bigPic?["height"]),
+                fallbackUrls: [replayUrl, liveStream].compactMap { $0 }.filter { $0 != finalStream }
+            )
+        }
 
-        return [FeedMedia(
-            type: isLive ? .live : .video,
+        let candidates = mediaInfo.map { collectProgressiveVideoCandidates(from: $0) } ?? []
+        let replayUrl = normalizeUrl(stringValue(mediaInfo?["replay_hd"]) ?? stringValue(mediaInfo?["replay_ld"]))
+        let allCandidates = (candidates + [replayUrl].compactMap { $0 }).reduce(into: [String]()) { acc, url in
+            if !url.isEmpty && !acc.contains(url) { acc.append(url) }
+        }
+        guard let finalStream = allCandidates.first else { return nil }
+
+        return FeedMedia(
+            type: .video,
             title: title,
             coverUrl: coverUrl,
             streamUrl: finalStream,
             downloadUrl: finalStream.contains(".m3u8") ? nil : finalStream,
             durationSeconds: duration,
-            liveStatus: liveStatus,
+            liveStatus: nil,
             replayUrl: replayUrl,
-            coverWidth: intValue(picBig?["width"]),
-            coverHeight: intValue(picBig?["height"])
-        )]
+            coverWidth: intValue(bigPic?["width"]),
+            coverHeight: intValue(bigPic?["height"]),
+            fallbackUrls: Array(allCandidates.dropFirst())
+        )
+    }
+
+    /// Collects AVPlayer-compatible progressive MP4 / HLS video URLs in descending compatibility order.
+    /// Explicitly excludes DASH segmented streams (`protocol == "dash"`, `type == 2`, `.m4s`) and audio-only tracks
+    /// that cause `AVPlayer` to stall indefinitely.
+    private static func collectProgressiveVideoCandidates(from mediaInfo: [String: Any]) -> [String] {
+        var result: [String] = []
+        func appendIfValid(_ raw: String?) {
+            guard let url = normalizeUrl(raw), !url.isEmpty else { return }
+            let lower = url.lowercased()
+            if lower.contains(".m4s") || lower.contains("protocol=dash") { return }
+            if !result.contains(url) {
+                result.append(url)
+            }
+        }
+
+        // 1. Direct progressive MP4 fields (most reliable on iOS AVPlayer)
+        let preferredKeys = [
+            "mp4_1080p_mp4",
+            "mp4_720p_mp4",
+            "mp4_hd_url",
+            "mp4_sd_url",
+            "mp4_ld_url",
+            "stream_url_hd",
+            "stream_url",
+        ]
+        for key in preferredKeys {
+            if let raw = stringValue(mediaInfo[key]) {
+                let lower = raw.lowercased()
+                if !lower.contains("hevc") && !lower.contains("h265") && !lower.contains("dash") {
+                    appendIfValid(raw)
+                }
+            }
+        }
+
+        // 2. Non-DASH progressive entries from playback_list
+        let playbackEntries: [[String: Any]]?
+        if let arr = mediaInfo["playback_list"] as? [[String: Any]] {
+            playbackEntries = arr
+        } else if let dict = mediaInfo["playback_list"] as? [String: Any],
+                  let arr = dict["play_info"] as? [[String: Any]] {
+            playbackEntries = arr
+        } else {
+            playbackEntries = nil
+        }
+
+        if let list = playbackEntries {
+            var scored: [(score: Int, quality: Int, url: String)] = []
+            for entry in list {
+                let meta = entry["meta"] as? [String: Any]
+                let playInfo = (entry["play_info"] as? [String: Any]) ?? entry
+                if boolValue(meta?["is_hidden"]) { continue }
+                let entryType = intValue(meta?["type"]) ?? intValue(playInfo["type"]) ?? -1
+                if entryType == 2 { continue }
+                let proto = (stringValue(playInfo["protocol"]) ?? stringValue(entry["protocol"]) ?? "").lowercased()
+                if proto == "dash" { continue }
+                let mime = (stringValue(playInfo["mime"]) ?? "").lowercased()
+                if mime.hasPrefix("audio/") { continue }
+                guard let url = normalizeUrl(stringValue(playInfo["url"])) else { continue }
+                let lowerUrl = url.lowercased()
+                if lowerUrl.contains(".m4s") || lowerUrl.contains("dash") { continue }
+
+                let quality = intValue(meta?["quality_index"])
+                    ?? intValue(playInfo["quality_index"])
+                    ?? intValue(entry["quality_index"])
+                    ?? 0
+                let isH265 = lowerUrl.contains("hevc") || lowerUrl.contains("h265") || mime.contains("hev") || mime.contains("hvc")
+                let isMp4 = mime.contains("mp4") || lowerUrl.contains(".mp4")
+                let isHls = lowerUrl.contains(".m3u8") || proto == "hls"
+                var score = 0
+                if isMp4 && !isH265 {
+                    score = 300
+                } else if isHls {
+                    score = 200
+                } else if isMp4 {
+                    score = 150
+                } else {
+                    score = 50
+                }
+                scored.append((score: score, quality: quality, url: url))
+            }
+            scored.sort { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.quality > rhs.quality
+            }
+            for item in scored {
+                appendIfValid(item.url)
+            }
+        }
+
+        // 3. Fallback to any remaining direct progressive fields including HEVC MP4
+        for key in preferredKeys + ["h265_mp4_hd", "h265_mp4_ld", "hevc_mp4_720p", "hevc_mp4_hd"] {
+            appendIfValid(stringValue(mediaInfo[key]))
+        }
+
+        return result
+    }
+
+    private static func parseMediaDuration(_ first: [String: Any]?, _ second: [String: Any]?) -> Int? {
+        for source in [second, first] {
+            guard let source else { continue }
+            for key in ["duration", "video_duration", "duration_time"] {
+                if let val = intValue(source[key]), val > 0 {
+                    return val > 10_000 ? val / 1000 : val
+                }
+            }
+        }
+        return nil
     }
 
     private static func parseUrlEntities(from status: [String: Any]) -> [FeedUrlEntity] {

@@ -425,7 +425,7 @@ struct ProfileView: View {
                 .foregroundStyle(AppPalette.secondaryText(colorScheme))
                 .padding(.top, 44)
         } else {
-            LazyVStack(spacing: 8) {
+            LazyVStack(spacing: 10) {
                 ForEach(list) { item in
                     FeedCardView(
                         item: item,
