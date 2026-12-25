@@ -28,14 +28,32 @@ struct SearchView: View {
     @State private var isSearching = false
     @State private var isLoadingMore = false
 
-    @State private var detailItem: FeedItem?
-    @State private var profileUid: String?
+    @State private var navPath: [AppRoute] = []
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @FocusState private var isFieldFocused: Bool
 
+    private var navActions: TabNavigationActions {
+        TabNavigationActions(
+            push: { route in
+                InlineVideoPlaybackManager.shared.stopAll()
+                navPath.append(route)
+            },
+            pop: {
+                InlineVideoPlaybackManager.shared.stopAll()
+                if !navPath.isEmpty {
+                    navPath.removeLast()
+                }
+            },
+            popToRoot: {
+                InlineVideoPlaybackManager.shared.stopAll()
+                navPath.removeAll()
+            }
+        )
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ZStack(alignment: .bottom) {
                 AppPalette.background(colorScheme).ignoresSafeArea()
 
@@ -69,11 +87,9 @@ struct SearchView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(item: $detailItem) { item in
-                StatusDetailView(initialItem: item)
-            }
-            .navigationDestination(item: $profileUid) { uid in
-                ProfileView(uid: uid)
+            .enableNativeSwipeBack()
+            .navigationDestination(for: AppRoute.self) { route in
+                AppRouteDestinationView(route: route)
             }
             .fullScreenCover(item: $gallerySelection) { sel in
                 ImageGalleryView(images: sel.images, initialIndex: sel.index)
@@ -101,6 +117,14 @@ struct SearchView: View {
                     Task { await submitSearch() }
                 }
             }
+        }
+        .environment(\.tabNavigation, navActions)
+        .onChange(of: navPath.count) { _, newCount in
+            coordinator.setNavigationDepth(newCount, for: .search)
+        }
+        .onChange(of: accountStore.sessionEpoch) { _, _ in
+            navPath = []
+            coordinator.setNavigationDepth(0, for: .search)
         }
     }
 
@@ -176,7 +200,7 @@ struct SearchView: View {
                     ForEach(history) { entry in
                         Button {
                             if let uid = entry.userId {
-                                profileUid = uid
+                                navPath.append(.profile(uid))
                             } else {
                                 query = entry.label
                                 Task { await submitSearch() }
@@ -325,7 +349,7 @@ struct SearchView: View {
                             ForEach(resultUsers) { user in
                                 Button {
                                     history = SearchHistoryStore.shared.touchUser(user)
-                                    profileUid = user.id
+                                    navPath.append(.profile(user.id))
                                 } label: {
                                     HStack(spacing: 12) {
                                         WeiboAvatarView(
@@ -371,8 +395,14 @@ struct SearchView: View {
                                 FeedCardView(
                                     item: item,
                                     isCurrentUserPost: item.authorId == accountStore.activeUid,
-                                    onOpenDetail: { detailItem = $0 },
-                                    onOpenProfile: { profileUid = $0 },
+                                    onOpenDetail: {
+                                        InlineVideoPlaybackManager.shared.stopAll()
+                                        navPath.append(.statusDetail($0))
+                                    },
+                                    onOpenProfile: {
+                                        InlineVideoPlaybackManager.shared.stopAll()
+                                        navPath.append(.profile($0))
+                                    },
                                     onTapTopic: { topic in
                                         query = topic
                                         Task { await submitSearch() }
@@ -500,7 +530,7 @@ struct SearchView: View {
                         isFieldFocused = false
                         isSuggestVisible = false
                         history = SearchHistoryStore.shared.touchUser(user)
-                        profileUid = user.id
+                        navPath.append(.profile(user.id))
                     } label: {
                         HStack(spacing: 10) {
                             WeiboAvatarView(urlString: user.avatarUrl, size: 32, verification: user.verification)

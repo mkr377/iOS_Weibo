@@ -4,7 +4,7 @@ import UIKit
 struct StatusDetailView: View {
     let initialItem: FeedItem
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.tabNavigation) private var tabNavigation
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboClientHolder.self) private var holder
     @Environment(WeiboAccountStore.self) private var accountStore
@@ -33,18 +33,15 @@ struct StatusDetailView: View {
 
     @State private var likeUsers: [SearchUserItem] = []
     @State private var likesPage: Int? = 1
-    @State private var subpageId = UUID()
     @State private var isLoadingLikes = false
 
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @State private var composeMode: ComposeMode?
-    @State private var profileUid: String?
-    @State private var nestedDetailItem: FeedItem?
 
     init(initialItem: FeedItem) {
         self.initialItem = initialItem
-        _item = State(initialValue: initialItem)
+        _item = State(initialValue: initialItem.normalizedForDisplay())
     }
 
     var body: some View {
@@ -74,15 +71,17 @@ struct StatusDetailView: View {
                                     isCardStyle: false,
                                     isCurrentUserPost: item.authorId == accountStore.activeUid,
                                     onOpenDetail: { target in
-                                        if target.id != item.id { nestedDetailItem = target }
+                                        if target.id != item.id {
+                                            tabNavigation.push(.statusDetail(target))
+                                        }
                                     },
-                                    onOpenProfile: { profileUid = $0 },
+                                    onOpenProfile: { tabNavigation.push(.profile($0)) },
                                     onTapTopic: { topic in
-                                        dismiss()
+                                        tabNavigation.pop()
                                         coordinator.openTopicSearch(topic)
                                     },
                                     onTapMention: { name in
-                                        dismiss()
+                                        tabNavigation.pop()
                                         coordinator.openTopicSearch(name)
                                     },
                                     onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
@@ -116,8 +115,6 @@ struct StatusDetailView: View {
             bottomComposerBar
         }
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { coordinator.enterSubpage(subpageId) }
-        .onDisappear { coordinator.leaveSubpage(subpageId) }
         .fullScreenCover(item: $gallerySelection) { sel in
             ImageGalleryView(images: sel.images, initialIndex: sel.index)
         }
@@ -130,12 +127,6 @@ struct StatusDetailView: View {
                 Task { await loadComments(reset: true) }
             }
         }
-        .navigationDestination(item: $profileUid) { uid in
-            ProfileView(uid: uid)
-        }
-        .navigationDestination(item: $nestedDetailItem) { target in
-            StatusDetailView(initialItem: target)
-        }
         .task {
             await loadAll()
         }
@@ -146,7 +137,7 @@ struct StatusDetailView: View {
     private func stickyAuthorHeader(onScrollTop: @escaping () -> Void) -> some View {
         HStack(spacing: 10) {
             Button {
-                dismiss()
+                tabNavigation.pop()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 16, weight: .semibold))
@@ -157,7 +148,7 @@ struct StatusDetailView: View {
             .buttonStyle(.plain)
 
             Button {
-                if !item.authorId.isEmpty { profileUid = item.authorId }
+                if !item.authorId.isEmpty { tabNavigation.push(.profile(item.authorId)) }
             } label: {
                 WeiboAvatarView(
                     urlString: item.authorAvatarUrl,
@@ -305,7 +296,7 @@ struct StatusDetailView: View {
                         comment: comment,
                         statusAuthorId: item.authorId,
                         showLikes: theme.showCommentLikes,
-                        onTapAuthor: { profileUid = $0 },
+                        onTapAuthor: { tabNavigation.push(.profile($0)) },
                         onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                         onReply: { composeMode = .comment(item, replyTo: comment) }
                     )
@@ -345,7 +336,7 @@ struct StatusDetailView: View {
                         comment: entry,
                         statusAuthorId: item.authorId,
                         showLikes: false,
-                        onTapAuthor: { profileUid = $0 },
+                        onTapAuthor: { tabNavigation.push(.profile($0)) },
                         onTapImage: { _, _ in },
                         onReply: {}
                     )
@@ -370,7 +361,7 @@ struct StatusDetailView: View {
             } else {
                 ForEach(likeUsers) { user in
                     Button {
-                        profileUid = user.id
+                        tabNavigation.push(.profile(user.id))
                     } label: {
                         HStack(spacing: 11) {
                             WeiboAvatarView(

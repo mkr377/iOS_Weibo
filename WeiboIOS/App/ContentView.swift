@@ -140,10 +140,28 @@ private struct MineTabContainer: View {
     @Environment(WeiboAccountStore.self) private var accountStore
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var showSettings = false
+    @State private var navPath: [AppRoute] = []
+
+    private var navActions: TabNavigationActions {
+        TabNavigationActions(
+            push: { route in
+                InlineVideoPlaybackManager.shared.stopAll()
+                navPath.append(route)
+            },
+            pop: {
+                InlineVideoPlaybackManager.shared.stopAll()
+                if !navPath.isEmpty {
+                    navPath.removeLast()
+                }
+            },
+            popToRoot: {
+                navPath.removeAll()
+            }
+        )
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Group {
                 if let uid = accountStore.activeUid, accountStore.isLoggedIn {
                     ProfileView(uid: uid, isCurrentUser: true)
@@ -157,7 +175,7 @@ private struct MineTabContainer: View {
                         }
 
                         Button {
-                            showSettings = true
+                            navPath.append(.settings)
                         } label: {
                             Image(systemName: "gearshape")
                                 .font(.system(size: 18, weight: .medium))
@@ -171,11 +189,20 @@ private struct MineTabContainer: View {
                         .padding(.trailing, 16)
                     }
                     .toolbar(.hidden, for: .navigationBar)
-                    .navigationDestination(isPresented: $showSettings) {
-                        SettingsView()
-                    }
                 }
             }
+            .enableNativeSwipeBack()
+            .navigationDestination(for: AppRoute.self) { route in
+                AppRouteDestinationView(route: route)
+            }
+        }
+        .environment(\.tabNavigation, navActions)
+        .onChange(of: navPath.count) { _, newCount in
+            coordinator.setNavigationDepth(newCount, for: .mine)
+        }
+        .onChange(of: accountStore.sessionEpoch) { _, _ in
+            navPath = []
+            coordinator.setNavigationDepth(0, for: .mine)
         }
     }
 }

@@ -4,7 +4,7 @@ struct ProfileView: View {
     let uid: String
     var isCurrentUser: Bool = false
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.tabNavigation) private var tabNavigation
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboClientHolder.self) private var holder
     @Environment(WeiboAccountStore.self) private var accountStore
@@ -33,7 +33,6 @@ struct ProfileView: View {
     @State private var posts: [FeedItem] = []
     @State private var postsPage: Int = 1
     @State private var photos: [FeedImage] = []
-    @State private var subpageId = UUID()
     @State private var loadedSessionKey: String?
     @State private var likedPosts: [FeedItem] = []
     @State private var isLoading = false
@@ -45,12 +44,8 @@ struct ProfileView: View {
     @State private var userSearchResults: [FeedItem] = []
     @State private var isSearchingUserPosts = false
 
-    @State private var detailItem: FeedItem?
-    @State private var nestedProfileUid: String?
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
-    @State private var showSettings = false
-    @State private var relationListMode: RelationListMode?
 
     private var videoPosts: [FeedItem] {
         posts.filter { $0.media != nil }
@@ -98,24 +93,6 @@ struct ProfileView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear {
-            if !isCurrentUser { coordinator.enterSubpage(subpageId) }
-        }
-        .onDisappear {
-            if !isCurrentUser { coordinator.leaveSubpage(subpageId) }
-        }
-        .navigationDestination(isPresented: $showSettings) {
-            SettingsView()
-        }
-        .navigationDestination(item: $detailItem) { item in
-            StatusDetailView(initialItem: item)
-        }
-        .navigationDestination(item: $nestedProfileUid) { targetUid in
-            ProfileView(uid: targetUid)
-        }
-        .navigationDestination(item: $relationListMode) { mode in
-            FollowFansListView(uid: uid, initialFollowers: mode == .followers, screenName: profile?.screenName ?? "用户")
-        }
         .fullScreenCover(item: $gallerySelection) { sel in
             ImageGalleryView(images: sel.images, initialIndex: sel.index)
         }
@@ -152,14 +129,18 @@ struct ProfileView: View {
                     )
 
                     if let cover = profile?.coverUrl, !cover.isEmpty {
-                        WeiboRemoteImage(
-                            urlString: cover,
-                            contentMode: .fill,
-                            keepPreviousImageWhileLoading: true
-                        )
+                        Color.clear
                             .frame(maxWidth: .infinity)
                             .frame(height: coverHeight)
+                            .overlay {
+                                WeiboRemoteImage(
+                                    urlString: cover,
+                                    contentMode: .fill,
+                                    keepPreviousImageWhileLoading: true
+                                )
+                            }
                             .clipped()
+                            .contentShape(Rectangle())
                             .onTapGesture {
                                 gallerySelection = GallerySelection(
                                     images: [FeedImage(id: "cover", thumbnailUrl: cover, largeUrl: cover, livePhotoVideoUrl: nil, width: nil, height: nil, type: nil)],
@@ -181,7 +162,7 @@ struct ProfileView: View {
                     HStack {
                         if !isCurrentUser {
                             Button {
-                                dismiss()
+                                tabNavigation.pop()
                             } label: {
                                 Image(systemName: "chevron.left")
                                     .font(.system(size: 16, weight: .semibold))
@@ -196,7 +177,7 @@ struct ProfileView: View {
 
                         if isCurrentUser {
                             Button {
-                                showSettings = true
+                                tabNavigation.push(.settings)
                             } label: {
                                 Image(systemName: "gearshape")
                                     .font(.system(size: 16, weight: .medium))
@@ -259,10 +240,18 @@ struct ProfileView: View {
                     HStack(spacing: 12) {
                         HStack(spacing: 16) {
                             inlineStat(value: profile?.followersCount ?? "--", label: "粉丝") {
-                                relationListMode = .followers
+                                tabNavigation.push(.relationList(
+                                    uid: uid,
+                                    initialFollowers: true,
+                                    screenName: profile?.screenName ?? "用户"
+                                ))
                             }
                             inlineStat(value: profile?.followingCount ?? "--", label: "关注") {
-                                relationListMode = .following
+                                tabNavigation.push(.relationList(
+                                    uid: uid,
+                                    initialFollowers: false,
+                                    screenName: profile?.screenName ?? "用户"
+                                ))
                             }
                             inlineStat(value: profile?.statusesCount ?? "--", label: "微博", onTap: nil)
                         }
@@ -430,9 +419,9 @@ struct ProfileView: View {
                     FeedCardView(
                         item: item,
                         isCurrentUserPost: item.authorId == accountStore.activeUid,
-                        onOpenDetail: { detailItem = $0 },
+                        onOpenDetail: { tabNavigation.push(.statusDetail($0)) },
                         onOpenProfile: { targetUid in
-                            if targetUid != uid { nestedProfileUid = targetUid }
+                            if targetUid != uid { tabNavigation.push(.profile(targetUid)) }
                         },
                         onTapTopic: { coordinator.openTopicSearch($0) },
                         onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
@@ -589,17 +578,12 @@ struct ProfileView: View {
 
 // MARK: - Follow / Fans List Subpage
 
-enum RelationListMode: Hashable {
-    case following
-    case followers
-}
-
-private struct FollowFansListView: View {
+struct FollowFansListView: View {
     let uid: String
     let initialFollowers: Bool
     let screenName: String
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.tabNavigation) private var tabNavigation
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboClientHolder.self) private var holder
     @Environment(ThemeSettings.self) private var theme
@@ -608,8 +592,6 @@ private struct FollowFansListView: View {
     @State private var showFollowers: Bool
     @State private var users: [SearchUserItem] = []
     @State private var isLoading = false
-    @State private var selectedUid: String?
-    @State private var subpageId = UUID()
 
     init(uid: String, initialFollowers: Bool, screenName: String) {
         self.uid = uid
@@ -622,7 +604,7 @@ private struct FollowFansListView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button {
-                    dismiss()
+                    tabNavigation.pop()
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
@@ -658,7 +640,7 @@ private struct FollowFansListView: View {
                     } else {
                         ForEach(users) { user in
                             Button {
-                                selectedUid = user.id
+                                tabNavigation.push(.profile(user.id))
                             } label: {
                                 HStack(spacing: 12) {
                                     WeiboAvatarView(urlString: user.avatarUrl, size: 42, verification: user.verification)
@@ -689,11 +671,6 @@ private struct FollowFansListView: View {
             .background(AppPalette.background(colorScheme))
         }
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear { coordinator.enterSubpage(subpageId) }
-        .onDisappear { coordinator.leaveSubpage(subpageId) }
-        .navigationDestination(item: $selectedUid) { target in
-            ProfileView(uid: target)
-        }
         .task(id: showFollowers) {
             isLoading = true
             users = (try? await holder.client.loadFriends(uid: uid, followers: showFollowers, page: 1))?.users ?? []

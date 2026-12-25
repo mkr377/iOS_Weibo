@@ -10,7 +10,7 @@ final class AppCoordinator {
     var timelineMenuExpanded: Bool = false
 
     var isTabBarHiddenByScroll: Bool = false
-    private(set) var activeSubpageIDs: Set<UUID> = []
+    private(set) var tabNavDepth: [MainTab: Int] = [:]
 
     var showLoginSheet: Bool = false
     var addingSecondaryAccount: Bool = false
@@ -25,15 +25,14 @@ final class AppCoordinator {
     private var toastDismissTask: Task<Void, Never>?
 
     var shouldShowBottomBar: Bool {
-        activeSubpageIDs.isEmpty && !isTabBarHiddenByScroll
+        tabNavDepth[selectedTab, default: 0] == 0 && !isTabBarHiddenByScroll
     }
 
-    func enterSubpage(_ id: UUID) {
-        activeSubpageIDs.insert(id)
-    }
-
-    func leaveSubpage(_ id: UUID) {
-        activeSubpageIDs.remove(id)
+    func setNavigationDepth(_ depth: Int, for tab: MainTab) {
+        let clamped = max(0, depth)
+        if tabNavDepth[tab, default: 0] != clamped {
+            tabNavDepth[tab] = clamped
+        }
     }
 
     init() {
@@ -108,6 +107,7 @@ final class AppCoordinator {
     func resetForAccountChange(uid: String?) {
         timelineMenuExpanded = false
         isTabBarHiddenByScroll = false
+        tabNavDepth = [:]
         if let uid, !uid.isEmpty {
             customGroups = TimelineCacheStore.shared.readGroups(uid: uid)
         } else {

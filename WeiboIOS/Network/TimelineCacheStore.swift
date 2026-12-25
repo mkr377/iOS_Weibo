@@ -15,8 +15,14 @@ final class TimelineCacheStore {
     func read(uid: String, selection: TimelineSelection) -> TimelinePage? {
         guard !uid.isEmpty else { return nil }
         let url = fileURL(uid: uid, selection: selection)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(TimelinePage.self, from: data)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(TimelinePage.self, from: data) else {
+            return nil
+        }
+        return TimelinePage(
+            items: decoded.items.map { $0.normalizedForDisplay() },
+            nextCursor: decoded.nextCursor
+        )
     }
 
     func write(_ page: TimelinePage, uid: String, selection: TimelineSelection) {

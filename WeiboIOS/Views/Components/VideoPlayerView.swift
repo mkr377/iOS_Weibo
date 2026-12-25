@@ -116,6 +116,7 @@ struct InlineVideoPlayerCard: View {
     let media: FeedMedia
     let playbackId: String
     var statusIdForRefresh: String? = nil
+    var isQuoted: Bool = false
     let onOpenFullscreen: (FeedMedia) -> Void
 
     @Environment(WeiboAccountStore.self) private var accountStore
@@ -150,11 +151,13 @@ struct InlineVideoPlayerCard: View {
         media: FeedMedia,
         playbackId: String,
         statusIdForRefresh: String? = nil,
+        isQuoted: Bool = false,
         onOpenFullscreen: @escaping (FeedMedia) -> Void
     ) {
         self.media = media
         self.playbackId = playbackId
         self.statusIdForRefresh = statusIdForRefresh
+        self.isQuoted = isQuoted
         self.onOpenFullscreen = onOpenFullscreen
         _activeMedia = State(initialValue: media)
         _duration = State(initialValue: Double(media.durationSeconds ?? 0))
@@ -164,92 +167,106 @@ struct InlineVideoPlayerCard: View {
         manager.activePlaybackId == playbackId
     }
 
-    private var cardHeight: CGFloat {
+    @ViewBuilder
+    private var sizedSurfacePlaceholder: some View {
         let ratio = activeMedia.coverAspectRatio
-        // Keep vertical videos compact enough in feed while giving landscape videos comfortable width
-        if ratio < 0.95 {
-            return 280
+        if ratio < 0.92 {
+            // Portrait video: keep compact width left-aligned instead of stretching full width
+            let height: CGFloat = isQuoted ? 226 : 262
+            let width = min(max(height * ratio, 132), isQuoted ? 182 : 212)
+            Color.black
+                .frame(width: width, height: height)
+        } else if ratio < 1.45 {
+            // Square / 4:3 video: cap height and scale width proportionally
+            let height: CGFloat = isQuoted ? 186 : 216
+            let width = min(max(height * ratio, 174), isQuoted ? 248 : 284)
+            Color.black
+                .frame(width: width, height: height)
+        } else {
+            // Standard landscape video (16:9 etc.): fit strictly inside container width with natural aspect ratio
+            let displayRatio = min(max(ratio, 1.45), 2.0)
+            Color.black
+                .aspectRatio(displayRatio, contentMode: .fit)
         }
-        return 212
     }
 
     var body: some View {
-        ZStack {
-            Color.black
-
-            if isActive, let player {
-                InlinePlayerSurfaceView(player: player, videoGravity: .resizeAspect)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showControls.toggle()
-                        }
-                        if showControls && isPlaying {
-                            scheduleControlsHide()
-                        }
-                    }
-
-                if isBuffering && errorMessage == nil {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.1)
-                        .padding(14)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-
-                if let errorMessage {
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(.white.opacity(0.9))
-                        Text(errorMessage)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                        HStack(spacing: 12) {
-                            Button("重试") {
-                                startPlayback(resetCandidates: true)
+        sizedSurfacePlaceholder
+            .overlay {
+                ZStack {
+                    if isActive, let player {
+                        InlinePlayerSurfaceView(player: player, videoGravity: .resizeAspect)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showControls.toggle()
+                                }
+                                if showControls && isPlaying {
+                                    scheduleControlsHide()
+                                }
                             }
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(theme.accentColor, in: Capsule())
 
-                            Button("全屏尝试") {
-                                stopPlayback()
-                                onOpenFullscreen(activeMedia)
-                            }
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.white.opacity(0.22), in: Capsule())
+                        if isBuffering && errorMessage == nil {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.1)
+                                .padding(14)
+                                .background(.black.opacity(0.45), in: Circle())
                         }
+
+                        if let errorMessage {
+                            VStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                Text(errorMessage)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                HStack(spacing: 12) {
+                                    Button("重试") {
+                                        startPlayback(resetCandidates: true)
+                                    }
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6)
+                                    .background(theme.accentColor, in: Capsule())
+
+                                    Button("全屏尝试") {
+                                        stopPlayback()
+                                        onOpenFullscreen(activeMedia)
+                                    }
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(.white.opacity(0.22), in: Capsule())
+                                }
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(.black.opacity(0.65))
+                        } else if showControls {
+                            inlineControlsOverlay
+                        }
+                    } else {
+                        posterOverlay
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(.black.opacity(0.65))
-                } else if showControls {
-                    inlineControlsOverlay
                 }
-            } else {
-                posterOverlay
             }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: cardHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onChange(of: manager.activePlaybackId) { _, newValue in
-            if newValue != playbackId && player != nil {
-                cleanupPlayer()
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: manager.activePlaybackId) { _, newValue in
+                if newValue != playbackId && player != nil {
+                    cleanupPlayer()
+                }
             }
-        }
-        .onDisappear {
-            if isActive || player != nil {
-                stopPlayback()
+            .onDisappear {
+                if isActive || player != nil {
+                    stopPlayback()
+                }
             }
-        }
     }
 
     // MARK: - Poster State
@@ -257,8 +274,10 @@ struct InlineVideoPlayerCard: View {
     private var posterOverlay: some View {
         ZStack {
             if let cover = activeMedia.coverUrl {
-                WeiboRemoteImage(urlString: cover, contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Color.clear
+                    .overlay {
+                        WeiboRemoteImage(urlString: cover, contentMode: .fill)
+                    }
                     .clipped()
             }
 
@@ -383,10 +402,12 @@ struct InlineVideoPlayerCard: View {
                 Spacer()
 
                 // Bottom scrubber + fullscreen
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(formatClock(currentTime))
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     Slider(
                         value: Binding(
@@ -408,24 +429,27 @@ struct InlineVideoPlayerCard: View {
                         }
                     )
                     .tint(.white)
+                    .controlSize(.mini)
 
                     Text(formatClock(duration))
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     Button {
                         stopPlayback()
                         onOpenFullscreen(activeMedia)
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 26, height: 26)
                             .background(.black.opacity(0.45), in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.bottom, 8)
             }
         }

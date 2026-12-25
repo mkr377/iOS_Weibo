@@ -31,11 +31,23 @@ final class WeiboClient {
     static let desktopUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
+    private enum FollowingFeedSource: Equatable {
+        case desktop(path: String, listId: String?, fid: String?, referer: String)
+        case mobileFriends
+    }
+
+    static let mobileUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
     private let accountStore: WeiboAccountStore
     private let session: URLSession
     private var specialFollowGid: String?
     private var latestTimelineGid: String?
+    private var latestTimelineApiPath: String?
     private var allFollowingGid: String?
+    private var allFollowingApiPath: String?
+    private var activeFollowingSource: FollowingFeedSource?
+    private var activeOriginalSource: FollowingFeedSource?
 
     init(accountStore: WeiboAccountStore) {
         self.accountStore = accountStore
@@ -49,7 +61,11 @@ final class WeiboClient {
     func resetSessionCache() {
         specialFollowGid = nil
         latestTimelineGid = nil
+        latestTimelineApiPath = nil
         allFollowingGid = nil
+        allFollowingApiPath = nil
+        activeFollowingSource = nil
+        activeOriginalSource = nil
     }
 
     private func requireCookie() throws -> String {
@@ -84,6 +100,7 @@ final class WeiboClient {
         guard let http = response as? HTTPURLResponse else {
             throw WeiboClientError.serverError("网络响应异常")
         }
+        accountStore.mergeResponseCookies(from: http, url: request.url)
         let body = String(data: data, encoding: .utf8) ?? ""
         guard (200...299).contains(http.statusCode) else {
             throw WeiboClientError.httpError(http.statusCode, String(body.prefix(80)))
@@ -92,6 +109,29 @@ final class WeiboClient {
             throw WeiboClientError.htmlResponse
         }
         return body
+    }
+
+    private func refreshXsrfTokenIfNeeded() async {
+        guard let cookie = accountStore.activeAccount?.cookieHeader,
+              WeiboAccountStore.extractCookieValue(cookie, name: "XSRF-TOKEN") == nil else {
+            return
+        }
+        _ = try? await fetchJson(path: WeiboEndpoints.config)
+    }
+
+    private func fetchMobileFriendsTimeline(cursor: String?) async throws -> TimelinePage {
+        let cookie = try requireCookie()
+        var components = URLComponents(string: WeiboEndpoints.mobileFriendsTimeline)
+        if let cursor, !cursor.isEmpty {
+            components?.queryItems = [URLQueryItem(name: "max_id", value: cursor)]
+        }
+        guard let url = components?.url else { throw WeiboClientError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        applyHeaders(to: &request, cookie: cookie, referer: "https://m.weibo.cn/", origin: "https://m.weibo.cn")
+        request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        let raw = try await perform(request)
+        return WeiboJsonParser.parseTimeline(raw)
     }
 
     func fetchJson(
@@ -218,7 +258,9 @@ final class WeiboClient {
             let parsed = WeiboJsonParser.parseTimelineGroups(raw)
             if let special = parsed.specialFollowGid { specialFollowGid = special }
             if let latest = parsed.latestTimelineGid { latestTimelineGid = latest }
+            if let latestPath = parsed.latestTimelineApiPath { latestTimelineApiPath = latestPath }
             if let allFollowing = parsed.allFollowingGid { allFollowingGid = allFollowing }
+            if let allPath = parsed.allFollowingApiPath { allFollowingApiPath = allPath }
             if !parsed.groups.isEmpty || latestTimelineGid != nil || allFollowingGid != nil {
                 return parsed.groups
             }
@@ -232,7 +274,9 @@ final class WeiboClient {
         let fallback = WeiboJsonParser.parseTimelineGroups(fallbackRaw)
         if let special = fallback.specialFollowGid { specialFollowGid = special }
         if let latest = fallback.latestTimelineGid { latestTimelineGid = latest }
+        if let latestPath = fallback.latestTimelineApiPath { latestTimelineApiPath = latestPath }
         if let allFollowing = fallback.allFollowingGid { allFollowingGid = allFollowing }
+        if let allPath = fallback.allFollowingApiPath { allFollowingApiPath = allPath }
         return fallback.groups
     }
 
@@ -256,6 +300,125 @@ final class WeiboClient {
         return nil
     }
 
+    private func normalizedDesktopApiPath(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("/ajax/") {
+            return trimmed
+        }
+        if trimmed.hasPrefix("ajax/") {
+            return "/" + trimmed
+        }
+        if let url = URL(string: trimmed), url.path.hasPrefix("/ajax/") {
+            return url.path
+        }
+        return nil
+    }
+
+    private func fetchFollowingSource(
+        _ source: FollowingFeedSource,
+        cursor: String?,
+        originalOnly: Bool
+    ) async throws -> TimelinePage {
+        switch source {
+        case .mobileFriends:
+            let page = try await fetchMobileFriendsTimeline(cursor: cursor)
+            if originalOnly {
+                return TimelinePage(items: page.items.filter { !$0.isRepost }, nextCursor: page.nextCursor)
+            }
+            return page
+
+        case .desktop(let path, let listId, let fid, let referer):
+            var params: [String: String] = [
+                "refresh": cursor == nil ? "4" : "0",
+                "count": path == WeiboEndpoints.groupTimeline ? "25" : "20",
+            ]
+            if let listId, !listId.isEmpty {
+                params["list_id"] = listId
+            }
+            if let fid, !fid.isEmpty {
+                params["fid"] = fid
+            }
+            if originalOnly {
+                params["is_ori"] = "1"
+            }
+            if let cursor, !cursor.isEmpty {
+                params["max_id"] = cursor
+            } else {
+                params["since_id"] = "0"
+            }
+            let raw = try await fetchJson(path: path, params: params, referer: referer)
+            let parsed = WeiboJsonParser.parseTimeline(raw)
+            if originalOnly {
+                return TimelinePage(items: parsed.items.filter { !$0.isRepost }, nextCursor: parsed.nextCursor)
+            }
+            return parsed
+        }
+    }
+
+    private func buildFollowingCandidates() -> [FollowingFeedSource] {
+        var sources: [FollowingFeedSource] = []
+        func appendUnique(_ source: FollowingFeedSource) {
+            if !sources.contains(source) {
+                sources.append(source)
+            }
+        }
+
+        let latestId = resolvedLatestListId()
+        let allId = resolvedAllFollowingListId()
+
+        // 1. Server-declared apipath for "最新微博" if provided by allGroups
+        if let apiPath = normalizedDesktopApiPath(latestTimelineApiPath), let latestId {
+            let fid = apiPath == WeiboEndpoints.following ? latestId : nil
+            appendUnique(.desktop(path: apiPath, listId: latestId, fid: fid, referer: WeiboEndpoints.home))
+        }
+
+        // 2. Standard desktop "最新微博" chronological friendstimeline with account's 11000<uid>
+        if let latestId {
+            appendUnique(.desktop(path: WeiboEndpoints.following, listId: latestId, fid: latestId, referer: WeiboEndpoints.home))
+        }
+
+        // 3. Proven Android-compatible friendstimeline list_id fallback
+        appendUnique(.desktop(
+            path: WeiboEndpoints.following,
+            listId: WeiboEndpoints.legacyLatestListId,
+            fid: WeiboEndpoints.legacyLatestListId,
+            referer: WeiboEndpoints.home
+        ))
+
+        // 4. Desktop unreadfriendstimeline ("全部关注" / "最新微博" modern web endpoint)
+        if let apiPath = normalizedDesktopApiPath(allFollowingApiPath), let allId {
+            appendUnique(.desktop(path: apiPath, listId: allId, fid: nil, referer: WeiboEndpoints.home))
+        }
+        if let allId {
+            appendUnique(.desktop(path: WeiboEndpoints.unreadFollowing, listId: allId, fid: nil, referer: WeiboEndpoints.home))
+        }
+        if let latestId {
+            appendUnique(.desktop(path: WeiboEndpoints.unreadFollowing, listId: latestId, fid: nil, referer: WeiboEndpoints.home))
+        }
+
+        // 5. Desktop groupstimeline fallback with latest gid
+        if let latestId {
+            appendUnique(.desktop(
+                path: WeiboEndpoints.groupTimeline,
+                listId: latestId,
+                fid: nil,
+                referer: "https://weibo.com/mygroups?gid=\(latestId)"
+            ))
+        }
+
+        // 6. Desktop friendstimeline with allFollowing gid
+        if let allId {
+            appendUnique(.desktop(path: WeiboEndpoints.following, listId: allId, fid: allId, referer: WeiboEndpoints.home))
+        }
+
+        // 7. Mobile H5 chronological friends timeline (works with SUB cookie alone, no list_id/XSRF needed)
+        appendUnique(.mobileFriends)
+
+        return sources
+    }
+
     // MARK: - Timeline
 
     func loadTimeline(selection: TimelineSelection, cursor: String? = nil) async throws -> TimelinePage {
@@ -263,11 +426,10 @@ final class WeiboClient {
         case .customGroup(let group):
             var params: [String: String] = [
                 "list_id": group.id,
-                "refresh": "4",
-                "fast_refresh": "1",
+                "refresh": cursor == nil ? "4" : "0",
                 "count": "25",
             ]
-            if let cursor { params["max_id"] = cursor }
+            if let cursor { params["max_id"] = cursor } else { params["since_id"] = "0" }
             let raw = try await fetchJson(
                 path: WeiboEndpoints.groupTimeline,
                 params: params,
@@ -283,88 +445,64 @@ final class WeiboClient {
     private func loadBuiltInTimeline(kind: TimelineKind, cursor: String? = nil) async throws -> TimelinePage {
         switch kind {
         case .following:
-            if latestTimelineGid == nil && cursor == nil {
-                _ = try? await loadTimelineGroups()
+            if let cursor, let activeSource = activeFollowingSource {
+                return try await fetchFollowingSource(activeSource, cursor: cursor, originalOnly: false)
             }
-            if let listId = resolvedLatestListId() {
-                var params: [String: String] = [
-                    "list_id": listId,
-                    "refresh": cursor == nil ? "4" : "0",
-                    "count": "20",
-                    "fid": listId,
-                ]
-                if let cursor { params["max_id"] = cursor } else { params["since_id"] = "0" }
-                if let raw = try? await fetchJson(path: WeiboEndpoints.following, params: params) {
-                    let parsed = WeiboJsonParser.parseTimeline(raw)
-                    if !parsed.items.isEmpty || cursor != nil {
-                        return parsed
-                    }
-                }
-                // Fallback 1: groupstimeline with the account's latest-feed gid
-                if cursor == nil {
-                    let groupParams: [String: String] = [
-                        "list_id": listId,
-                        "refresh": "4",
-                        "fast_refresh": "1",
-                        "count": "25",
-                    ]
-                    if let raw = try? await fetchJson(
-                        path: WeiboEndpoints.groupTimeline,
-                        params: groupParams,
-                        referer: "https://weibo.com/mygroups?gid=\(listId)"
-                    ) {
-                        let parsed = WeiboJsonParser.parseTimeline(raw)
-                        if !parsed.items.isEmpty {
-                            return parsed
-                        }
-                    }
+            if cursor == nil {
+                await refreshXsrfTokenIfNeeded()
+                if latestTimelineGid == nil && allFollowingGid == nil {
+                    _ = try? await loadTimelineGroups()
                 }
             }
-
-            // Fallback 2: account's "全部关注" list_id
-            if let allId = resolvedAllFollowingListId() {
-                var params: [String: String] = [
-                    "list_id": allId,
-                    "refresh": cursor == nil ? "4" : "0",
-                    "count": "20",
-                    "fid": allId,
-                ]
-                if let cursor { params["max_id"] = cursor } else { params["since_id"] = "0" }
-                if let raw = try? await fetchJson(path: WeiboEndpoints.following, params: params) {
-                    let parsed = WeiboJsonParser.parseTimeline(raw)
-                    if !parsed.items.isEmpty || cursor != nil {
-                        return parsed
+            let candidates = buildFollowingCandidates()
+            var lastError: Error?
+            var hadEmptySuccess = false
+            for source in candidates {
+                do {
+                    let page = try await fetchFollowingSource(source, cursor: cursor, originalOnly: false)
+                    if !page.items.isEmpty {
+                        activeFollowingSource = source
+                        return page
                     }
+                    hadEmptySuccess = true
+                } catch {
+                    lastError = error
                 }
             }
-
-            // Fallback 3: plain friendstimeline without hard-coded list_id
-            var plainParams: [String: String] = [
-                "refresh": cursor == nil ? "4" : "0",
-                "count": "20",
-            ]
-            if let cursor { plainParams["max_id"] = cursor } else { plainParams["since_id"] = "0" }
-            let raw = try await fetchJson(path: WeiboEndpoints.following, params: plainParams)
-            return WeiboJsonParser.parseTimeline(raw)
+            if !hadEmptySuccess, let lastError {
+                throw lastError
+            }
+            return TimelinePage(items: [], nextCursor: nil)
 
         case .original:
-            if latestTimelineGid == nil && cursor == nil {
-                _ = try? await loadTimelineGroups()
+            if let cursor, let activeSource = activeOriginalSource {
+                return try await fetchFollowingSource(activeSource, cursor: cursor, originalOnly: true)
             }
-            var params: [String: String] = [
-                "refresh": cursor == nil ? "4" : "0",
-                "count": "20",
-                "is_ori": "1",
-            ]
-            if let listId = resolvedLatestListId() {
-                params["list_id"] = listId
-                params["fid"] = listId
+            if cursor == nil {
+                await refreshXsrfTokenIfNeeded()
+                if latestTimelineGid == nil && allFollowingGid == nil {
+                    _ = try? await loadTimelineGroups()
+                }
             }
-            if let cursor { params["max_id"] = cursor } else { params["since_id"] = "0" }
-            let raw = try await fetchJson(path: WeiboEndpoints.following, params: params)
-            let parsed = WeiboJsonParser.parseTimeline(raw)
-            let filtered = parsed.items.filter { !$0.isRepost }
-            return TimelinePage(items: filtered, nextCursor: parsed.nextCursor)
+            let candidates = buildFollowingCandidates()
+            var lastError: Error?
+            var hadEmptySuccess = false
+            for source in candidates {
+                do {
+                    let page = try await fetchFollowingSource(source, cursor: cursor, originalOnly: true)
+                    if !page.items.isEmpty {
+                        activeOriginalSource = source
+                        return page
+                    }
+                    hadEmptySuccess = true
+                } catch {
+                    lastError = error
+                }
+            }
+            if !hadEmptySuccess, let lastError {
+                throw lastError
+            }
+            return TimelinePage(items: [], nextCursor: nil)
 
         case .friendsCircle:
             var params: [String: String] = [

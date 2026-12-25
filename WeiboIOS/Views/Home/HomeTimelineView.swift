@@ -18,14 +18,32 @@ struct HomeTimelineView: View {
     @State private var showPositionPill = false
     @State private var hidePillTask: Task<Void, Never>?
 
-    @State private var detailItem: FeedItem?
-    @State private var profileUid: String?
+    @State private var navPath: [AppRoute] = []
     @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @State private var composeTarget: ComposeMode?
 
+    private var navActions: TabNavigationActions {
+        TabNavigationActions(
+            push: { route in
+                InlineVideoPlaybackManager.shared.stopAll()
+                navPath.append(route)
+            },
+            pop: {
+                InlineVideoPlaybackManager.shared.stopAll()
+                if !navPath.isEmpty {
+                    navPath.removeLast()
+                }
+            },
+            popToRoot: {
+                InlineVideoPlaybackManager.shared.stopAll()
+                navPath.removeAll()
+            }
+        )
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             ZStack {
                 AppPalette.background(colorScheme).ignoresSafeArea()
 
@@ -41,11 +59,9 @@ struct HomeTimelineView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(item: $detailItem) { item in
-                StatusDetailView(initialItem: item)
-            }
-            .navigationDestination(item: $profileUid) { uid in
-                ProfileView(uid: uid)
+            .enableNativeSwipeBack()
+            .navigationDestination(for: AppRoute.self) { route in
+                AppRouteDestinationView(route: route)
             }
             .fullScreenCover(item: $gallerySelection) { selection in
                 ImageGalleryView(images: selection.images, initialIndex: selection.index)
@@ -65,6 +81,14 @@ struct HomeTimelineView: View {
             .onChange(of: coordinator.homeRefreshTrigger) { _, _ in
                 Task { await refresh(showToast: false) }
             }
+        }
+        .environment(\.tabNavigation, navActions)
+        .onChange(of: navPath.count) { _, newCount in
+            coordinator.setNavigationDepth(newCount, for: .home)
+        }
+        .onChange(of: accountStore.sessionEpoch) { _, _ in
+            navPath = []
+            coordinator.setNavigationDepth(0, for: .home)
         }
     }
 
@@ -108,11 +132,11 @@ struct HomeTimelineView: View {
                                     isExpandingLongText: expandingIds.contains(item.id),
                                     onOpenDetail: {
                                         InlineVideoPlaybackManager.shared.stopAll()
-                                        detailItem = $0
+                                        navPath.append(.statusDetail($0))
                                     },
                                     onOpenProfile: {
                                         InlineVideoPlaybackManager.shared.stopAll()
-                                        profileUid = $0
+                                        navPath.append(.profile($0))
                                     },
                                     onTapTopic: { coordinator.openTopicSearch($0) },
                                     onTapMention: { name in coordinator.openTopicSearch(name) },
@@ -120,9 +144,15 @@ struct HomeTimelineView: View {
                                     onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                                     onPlayVideo: { playingMedia = $0 },
                                     onLike: { target in Task { await toggleLike(target) } },
-                                    onComment: { target in detailItem = target },
+                                    onComment: { target in
+                                        InlineVideoPlaybackManager.shared.stopAll()
+                                        navPath.append(.statusDetail(target))
+                                    },
                                     onLongPressComment: { target in composeTarget = .comment(target, replyTo: nil) },
-                                    onRepost: { target in detailItem = target },
+                                    onRepost: { target in
+                                        InlineVideoPlaybackManager.shared.stopAll()
+                                        navPath.append(.statusDetail(target))
+                                    },
                                     onLongPressRepost: { target in composeTarget = .repost(target) },
                                     onFavorite: { target in Task { await toggleFavorite(target) } },
                                     onDelete: { target in Task { await deleteStatus(target) } },
@@ -244,16 +274,28 @@ struct HomeTimelineView: View {
         do {
             let oldIds = Set(items.map(\.id))
             let page = try await holder.client.loadTimeline(selection: selection, cursor: nil)
-            items = page.items
-            nextCursor = page.nextCursor
-            if !page.items.isEmpty {
-                TimelineCacheStore.shared.write(page, uid: uid, selection: selection)
+            guard coordinator.timelineSelection == selection else {
+                isLoading = false
+                return
+            }
+            let normalizedItems = page.items.map { $0.normalizedForDisplay() }
+            if !normalizedItems.isEmpty || items.isEmpty {
+                items = normalizedItems
+                nextCursor = page.nextCursor
+            }
+            if !normalizedItems.isEmpty {
+                let normalizedPage = TimelinePage(items: normalizedItems, nextCursor: page.nextCursor)
+                TimelineCacheStore.shared.write(normalizedPage, uid: uid, selection: selection)
             }
             if showToast {
-                let newCount = page.items.filter { !oldIds.contains($0.id) }.count
+                let newCount = normalizedItems.filter { !oldIds.contains($0.id) }.count
                 coordinator.showToast(newCount > 0 ? "更新了 \(newCount) 条新微博" : "已是最新内容")
             }
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                isLoading = false
+                return
+            }
             let msg = UserFriendlyMessages.sanitizeError(error, fallback: "刷新失败，请稍后重试")
             if !msg.isEmpty {
                 coordinator.showToast(msg, isLoggedIn: accountStore.isLoggedIn)
@@ -268,8 +310,14 @@ struct HomeTimelineView: View {
         isLoadingMore = true
         do {
             let page = try await holder.client.loadTimeline(selection: selection, cursor: cursor)
+            guard coordinator.timelineSelection == selection else {
+                isLoadingMore = false
+                return
+            }
             let existing = Set(items.map(\.id))
-            let appended = page.items.filter { !existing.contains($0.id) }
+            let appended = page.items
+                .map { $0.normalizedForDisplay() }
+                .filter { !existing.contains($0.id) }
             items.append(contentsOf: appended)
             nextCursor = appended.isEmpty ? nil : page.nextCursor
         } catch {

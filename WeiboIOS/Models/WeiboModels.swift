@@ -198,6 +198,57 @@ struct FeedItem: Identifiable, Codable, Hashable, Sendable {
             verification: verification
         )
     }
+
+    func updatingMedias(_ newMedias: [FeedMedia], retweeted: FeedItem?) -> FeedItem {
+        FeedItem(
+            id: id,
+            statusId: statusId,
+            authorId: authorId,
+            authorName: authorName,
+            authorAvatarUrl: authorAvatarUrl,
+            createdAt: createdAt,
+            source: source,
+            ipLocation: ipLocation,
+            locationName: locationName,
+            locationUrl: locationUrl,
+            text: text,
+            isLongText: isLongText,
+            requiresLongTextFetch: requiresLongTextFetch,
+            emoticons: emoticons,
+            repostsCount: repostsCount,
+            commentsCount: commentsCount,
+            likesCount: likesCount,
+            liked: liked,
+            favorited: favorited,
+            images: images,
+            medias: newMedias,
+            urlEntities: urlEntities,
+            retweetedStatus: retweeted,
+            isEdited: isEdited,
+            editCount: editCount,
+            isPinned: isPinned,
+            visibility: visibility,
+            verified: verified,
+            verifiedType: verifiedType,
+            verification: verification
+        )
+    }
+
+    /// Ensures reposts never duplicate the original post's video on the outer status
+    /// (including legacy disk-cached items decoded from earlier builds).
+    func normalizedForDisplay() -> FeedItem {
+        guard let rt = retweetedStatus else { return self }
+        let normalizedRt: FeedItem
+        if rt.medias.isEmpty && !medias.isEmpty {
+            normalizedRt = rt.updatingMedias(medias, retweeted: rt.retweetedStatus)
+        } else {
+            normalizedRt = rt
+        }
+        if medias.isEmpty && normalizedRt == rt {
+            return self
+        }
+        return updatingMedias([], retweeted: normalizedRt)
+    }
 }
 
 struct FeedImage: Identifiable, Codable, Hashable, Sendable {
@@ -392,8 +443,12 @@ struct FeedMedia: Identifiable, Codable, Hashable, Sendable {
     }
 
     var coverAspectRatio: CGFloat {
-        guard let w = coverWidth, let h = coverHeight, w > 0, h > 0 else { return 16.0 / 10.0 }
-        return min(max(CGFloat(w) / CGFloat(h), 0.85), 2.1)
+        guard let w = coverWidth, let h = coverHeight, w > 0, h > 0 else { return 16.0 / 9.0 }
+        return min(max(CGFloat(w) / CGFloat(h), 0.56), 2.0)
+    }
+
+    var isPortraitVideo: Bool {
+        coverAspectRatio < 0.92
     }
 }
 

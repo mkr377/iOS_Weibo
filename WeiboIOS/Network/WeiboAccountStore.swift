@@ -128,6 +128,57 @@ final class WeiboAccountStore {
         save()
     }
 
+    /// Merges refreshed cookies (e.g. XSRF-TOKEN, WBPSESS, SUB) returned via Set-Cookie
+    /// without bumping `sessionEpoch` so views stay stable.
+    func mergeResponseCookies(from response: HTTPURLResponse, url: URL?) {
+        guard let targetURL = response.url ?? url else {
+            return
+        }
+        var headerFields: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let k = key as? String, let v = value as? String {
+                headerFields[k] = v
+            }
+        }
+        guard !headerFields.isEmpty else { return }
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: targetURL)
+        guard !parsed.isEmpty,
+              let uid = activeUid,
+              let index = accounts.firstIndex(where: { $0.uid == uid }) else {
+            return
+        }
+
+        var cookieMap: [String: String] = [:]
+        for part in accounts[index].cookieHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { cookieMap[key] = val }
+        }
+
+        var changed = false
+        for cookie in parsed {
+            let name = cookie.name.trimmingCharacters(in: .whitespaces)
+            let value = cookie.value.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !value.isEmpty, value.lowercased() != "deleted" else { continue }
+            if cookieMap[name] != value {
+                cookieMap[name] = value
+                changed = true
+            }
+        }
+        guard changed else { return }
+
+        let merged = cookieMap
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+        guard Self.hasAuthenticatedCookie(merged) else { return }
+        accounts[index].cookieHeader = merged
+        accounts[index].updatedAt = Date()
+        save()
+    }
+
     func switchAccount(to uid: String) async {
         guard let target = accounts.first(where: { $0.uid == uid }) else { return }
         activeUid = uid

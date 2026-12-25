@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - 1:1 Port of Original Card-Based Settings Screen (No Generic SwiftUI Form)
 
 struct SettingsView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.tabNavigation) private var tabNavigation
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(ThemeSettings.self) private var theme
     @Environment(WeiboAccountStore.self) private var accountStore
@@ -20,7 +20,6 @@ struct SettingsView: View {
     @State private var showLogoutConfirm = false
     @State private var pendingDeleteAccount: SavedAccount?
     @State private var cacheBytes: Int64 = 0
-    @State private var subpageId = UUID()
 
     var body: some View {
         @Bindable var theme = theme
@@ -29,8 +28,7 @@ struct SettingsView: View {
             // Original clean settings header with back button
             HStack {
                 Button {
-                    coordinator.leaveSubpage(subpageId)
-                    dismiss()
+                    tabNavigation.pop()
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
@@ -99,11 +97,7 @@ struct SettingsView: View {
         .background(AppPalette.background(colorScheme).ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
-            coordinator.enterSubpage(subpageId)
             refreshCacheSize()
-        }
-        .onDisappear {
-            coordinator.leaveSubpage(subpageId)
         }
         .alert("退出当前账号", isPresented: $showLogoutConfirm) {
             Button("取消", role: .cancel) {}

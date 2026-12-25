@@ -165,18 +165,21 @@ struct FeedCardView: View {
                 )
             }
 
-            if let media = item.media {
+            // Standalone post video only — reposts render video exclusively inside the quoted original card
+            if item.retweetedStatus == nil, let media = item.media {
                 InlineVideoPlayerCard(
                     media: media,
                     playbackId: "post-\(item.id)-\(media.id)",
                     statusIdForRefresh: item.statusId.isEmpty ? item.id : item.statusId,
+                    isQuoted: false,
                     onOpenFullscreen: { resolved in onPlayVideo?(resolved) }
                 )
             }
 
             // Quoted / Retweeted Status Card (Original Rounded Light-Gray Block)
             if let rt = item.retweetedStatus {
-                VStack(alignment: .leading, spacing: 9) {
+                let quotedMedia = rt.media ?? item.media
+                VStack(alignment: .leading, spacing: 10) {
                     RichTextView(
                         text: rt.text,
                         urlEntities: rt.urlEntities,
@@ -200,11 +203,12 @@ struct FeedCardView: View {
                         )
                     }
 
-                    if let media = rt.media {
+                    if let media = quotedMedia {
                         InlineVideoPlayerCard(
                             media: media,
                             playbackId: "rt-\(item.id)-\(rt.id)-\(media.id)",
                             statusIdForRefresh: rt.statusId.isEmpty ? rt.id : rt.statusId,
+                            isQuoted: true,
                             onOpenFullscreen: { resolved in onPlayVideo?(resolved) }
                         )
                     }
@@ -213,12 +217,14 @@ struct FeedCardView: View {
                         FeedLocationCapsule(name: loc)
                     }
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     AppPalette.quotedBackground(colorScheme),
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture {
                     onOpenDetail?(rt)
@@ -382,20 +388,26 @@ struct ImageGridView: View {
 
     var body: some View {
         if images.count == 1, let first = images.first {
-            let ratio = max(first.preferredAspectRatio, 0.75)
-            WeiboRemoteImage(
-                urlString: first.displayUrl(for: quality, isSingleImage: true),
-                fallbackUrlString: first.fallbackDisplayUrl(for: quality),
-                contentMode: .fill
-            )
-            .frame(maxWidth: 240, maxHeight: 280)
-            .aspectRatio(ratio, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(alignment: .bottomTrailing) {
-                badge(for: first)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .onTapGesture { onTap(0) }
+            let ratio = max(first.preferredAspectRatio, 0.65)
+            let maxW: CGFloat = 240
+            let maxH: CGFloat = 280
+            let displayWidth = min(maxW, maxH * ratio)
+            let displayHeight = displayWidth / ratio
+            Color.clear
+                .frame(width: displayWidth, height: displayHeight)
+                .overlay {
+                    WeiboRemoteImage(
+                        urlString: first.displayUrl(for: quality, isSingleImage: true),
+                        fallbackUrlString: first.fallbackDisplayUrl(for: quality),
+                        contentMode: .fill
+                    )
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(alignment: .bottomTrailing) {
+                    badge(for: first)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .onTapGesture { onTap(0) }
         } else {
             LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(Array(images.prefix(9).enumerated()), id: \.offset) { index, image in

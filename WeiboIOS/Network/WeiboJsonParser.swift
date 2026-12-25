@@ -11,6 +11,12 @@ enum WeiboJsonParser {
         return obj
     }
 
+    private static func dictArray(_ value: Any?) -> [[String: Any]]? {
+        guard let arr = value as? [Any] else { return nil }
+        let dicts = arr.compactMap { $0 as? [String: Any] }
+        return dicts.isEmpty && !arr.isEmpty ? nil : dicts
+    }
+
     private static func stringValue(_ value: Any?) -> String? {
         switch value {
         case let s as String:
@@ -220,60 +226,77 @@ enum WeiboJsonParser {
         let groups: [TimelineGroup]
         let specialFollowGid: String?
         let latestTimelineGid: String?
+        let latestTimelineApiPath: String?
         let allFollowingGid: String?
+        let allFollowingApiPath: String?
     }
 
     static func parseTimelineGroups(_ raw: String) -> ParsedTimelineGroups {
         guard let root = jsonObject(from: raw) else {
-            return ParsedTimelineGroups(groups: [], specialFollowGid: nil, latestTimelineGid: nil, allFollowingGid: nil)
+            return ParsedTimelineGroups(
+                groups: [],
+                specialFollowGid: nil,
+                latestTimelineGid: nil,
+                latestTimelineApiPath: nil,
+                allFollowingGid: nil,
+                allFollowingApiPath: nil
+            )
         }
-        var specialGid: String?
-        var latestGid: String?
-        var allFollowingGid: String?
-        findNamedGroupGid(in: root, targetNames: ["特别关注"], result: &specialGid)
-        findNamedGroupGid(in: root, targetNames: ["最新微博"], result: &latestGid)
-        findNamedGroupGid(in: root, targetNames: ["全部关注"], result: &allFollowingGid)
+        var specialInfo: (gid: String, apiPath: String?)?
+        var latestInfo: (gid: String, apiPath: String?)?
+        var allFollowingInfo: (gid: String, apiPath: String?)?
+        findNamedGroupInfo(in: root, targetNames: ["特别关注"], result: &specialInfo)
+        findNamedGroupInfo(in: root, targetNames: ["最新微博"], result: &latestInfo)
+        findNamedGroupInfo(in: root, targetNames: ["全部关注"], result: &allFollowingInfo)
 
         var collected: [TimelineGroup] = []
         var seenIds: Set<String> = []
 
-        let topGroups = (root["groups"] as? [[String: Any]])
-            ?? ((root["data"] as? [String: Any])?["groups"] as? [[String: Any]])
+        let topGroups = dictArray(root["groups"])
+            ?? dictArray((root["data"] as? [String: Any])?["groups"])
 
         if let topGroups, hasCategorizedSections(topGroups) {
             for section in topGroups {
                 let title = (stringValue(section["title"]) ?? "").trimmingCharacters(in: .whitespaces)
                 guard customGroupSectionTitles.contains(title) else { continue }
-                let list = (section["group"] as? [[String: Any]]) ?? (section["lists"] as? [[String: Any]]) ?? []
+                let list = dictArray(section["group"]) ?? dictArray(section["lists"]) ?? []
                 collectCustomGroups(from: list, into: &collected, seenIds: &seenIds)
             }
             return ParsedTimelineGroups(
                 groups: collected,
-                specialFollowGid: specialGid,
-                latestTimelineGid: latestGid,
-                allFollowingGid: allFollowingGid
+                specialFollowGid: specialInfo?.gid,
+                latestTimelineGid: latestInfo?.gid,
+                latestTimelineApiPath: latestInfo?.apiPath,
+                allFollowingGid: allFollowingInfo?.gid,
+                allFollowingApiPath: allFollowingInfo?.apiPath
             )
         }
 
         let data = root["data"] as? [String: Any]
         let candidates: [[String: Any]] =
-            (data?["custom"] as? [[String: Any]])
-            ?? (data?["lists"] as? [[String: Any]])
-            ?? (data?["groups"] as? [[String: Any]])
-            ?? (root["custom"] as? [[String: Any]])
-            ?? (root["lists"] as? [[String: Any]])
+            dictArray(data?["custom"])
+            ?? dictArray(data?["lists"])
+            ?? dictArray(data?["groups"])
+            ?? dictArray(root["custom"])
+            ?? dictArray(root["lists"])
             ?? topGroups
             ?? []
         collectCustomGroups(from: candidates, into: &collected, seenIds: &seenIds)
         return ParsedTimelineGroups(
             groups: collected,
-            specialFollowGid: specialGid,
-            latestTimelineGid: latestGid,
-            allFollowingGid: allFollowingGid
+            specialFollowGid: specialInfo?.gid,
+            latestTimelineGid: latestInfo?.gid,
+            latestTimelineApiPath: latestInfo?.apiPath,
+            allFollowingGid: allFollowingInfo?.gid,
+            allFollowingApiPath: allFollowingInfo?.apiPath
         )
     }
 
-    private static func findNamedGroupGid(in node: Any, targetNames: Set<String>, result: inout String?) {
+    private static func findNamedGroupInfo(
+        in node: Any,
+        targetNames: Set<String>,
+        result: inout (gid: String, apiPath: String?)?
+    ) {
         if result != nil { return }
         if let dict = node as? [String: Any] {
             let titles = [stringValue(dict["title"]), stringValue(dict["name"]), stringValue(dict["name_cn"])]
@@ -284,16 +307,17 @@ enum WeiboJsonParser {
                     ?? stringValue(dict["group_id"])
                     ?? stringValue(dict["id"]),
                    gid != "0" {
-                    result = gid
+                    let apiPath = stringValue(dict["apipath"]) ?? stringValue(dict["api_path"])
+                    result = (gid: gid, apiPath: apiPath)
                     return
                 }
             }
             for (_, v) in dict {
-                findNamedGroupGid(in: v, targetNames: targetNames, result: &result)
+                findNamedGroupInfo(in: v, targetNames: targetNames, result: &result)
             }
         } else if let arr = node as? [Any] {
             for item in arr {
-                findNamedGroupGid(in: item, targetNames: targetNames, result: &result)
+                findNamedGroupInfo(in: item, targetNames: targetNames, result: &result)
             }
         }
     }
@@ -301,7 +325,7 @@ enum WeiboJsonParser {
     private static func hasCategorizedSections(_ sections: [[String: Any]]) -> Bool {
         sections.contains { obj in
             let title = (stringValue(obj["title"]) ?? "").trimmingCharacters(in: .whitespaces)
-            return obj["group"] is [[String: Any]]
+            return dictArray(obj["group"]) != nil
                 || customGroupSectionTitles.contains(title)
                 || ignoredGroupSectionTitles.contains(title)
         }
@@ -313,7 +337,7 @@ enum WeiboJsonParser {
         seenIds: inout Set<String>
     ) {
         for item in list {
-            if let nested = (item["group"] as? [[String: Any]]) ?? (item["lists"] as? [[String: Any]]) {
+            if let nested = dictArray(item["group"]) ?? dictArray(item["lists"]) {
                 let title = (stringValue(item["title"]) ?? "").trimmingCharacters(in: .whitespaces)
                 if title.isEmpty || customGroupSectionTitles.contains(title) {
                     collectCustomGroups(from: nested, into: &target, seenIds: &seenIds)
@@ -343,13 +367,33 @@ enum WeiboJsonParser {
             return TimelinePage(items: [], nextCursor: nil)
         }
         let data = root["data"] as? [String: Any]
-        let statuses = (root["statuses"] as? [[String: Any]])
-            ?? (data?["statuses"] as? [[String: Any]])
-            ?? (data?["list"] as? [[String: Any]])
-            ?? (root["list"] as? [[String: Any]])
+        let rawEntries: [[String: Any]] =
+            dictArray(root["statuses"])
+            ?? dictArray(data?["statuses"])
+            ?? dictArray(data?["list"])
+            ?? dictArray(root["list"])
+            ?? dictArray(data?["cards"])
+            ?? dictArray(root["cards"])
             ?? []
-        let items = statuses.compactMap { entry -> FeedItem? in
-            let status = (entry["mblog"] as? [String: Any]) ?? entry
+
+        var statusObjects: [[String: Any]] = []
+        for entry in rawEntries {
+            if let mblog = entry["mblog"] as? [String: Any] {
+                statusObjects.append(mblog)
+            } else if let nestedStatus = entry["status"] as? [String: Any] {
+                statusObjects.append(nestedStatus)
+            } else if let cardGroup = dictArray(entry["card_group"]) {
+                for sub in cardGroup {
+                    if let mblog = sub["mblog"] as? [String: Any] {
+                        statusObjects.append(mblog)
+                    }
+                }
+            } else {
+                statusObjects.append(entry)
+            }
+        }
+
+        let items = statusObjects.compactMap { status -> FeedItem? in
             if looksLikeAd(status) { return nil }
             return parseFeedItem(status)
         }
@@ -364,6 +408,7 @@ enum WeiboJsonParser {
     }
 
     private static func looksLikeAd(_ status: [String: Any]) -> Bool {
+        if boolValue(status["is_ad"]) { return true }
         if (intValue(status["mblogtype"]) ?? 0) == 1 { return true }
         if (intValue(status["ad_state"]) ?? 0) == 1 { return true }
         if let promotion = status["promotion"] as? [String: Any],
@@ -378,13 +423,17 @@ enum WeiboJsonParser {
             return TimelinePage(items: [], nextCursor: nil)
         }
         let data = root["data"] as? [String: Any]
-        let list = (data?["list"] as? [[String: Any]])
-            ?? (data?["statuses"] as? [[String: Any]])
-            ?? (root["statuses"] as? [[String: Any]])
+        let list = dictArray(data?["list"])
+            ?? dictArray(data?["statuses"])
+            ?? dictArray(root["statuses"])
+            ?? dictArray(root["list"])
             ?? []
         let items = list.compactMap { entry -> FeedItem? in
             if let nested = entry["status"] as? [String: Any] {
                 return parseFeedItem(nested)
+            }
+            if let mblog = entry["mblog"] as? [String: Any] {
+                return parseFeedItem(mblog)
             }
             return parseFeedItem(entry)
         }
@@ -397,7 +446,7 @@ enum WeiboJsonParser {
             return TimelinePage(items: [], nextCursor: nil)
         }
         let data = root["data"] as? [String: Any]
-        let list = (data?["list"] as? [[String: Any]]) ?? []
+        let list = dictArray(data?["list"]) ?? dictArray(data?["statuses"]) ?? []
         let items = list.compactMap { parseFeedItem($0) }
         let nextCursor = items.isEmpty ? nil : String(page + 1)
         return TimelinePage(items: items, nextCursor: nextCursor)
@@ -421,7 +470,7 @@ enum WeiboJsonParser {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    static func parseFeedItem(_ status: [String: Any]) -> FeedItem? {
+    static func parseFeedItem(_ status: [String: Any], allowRetweeted: Bool = true) -> FeedItem? {
         let id = stringValue(status["idstr"]) ?? stringValue(status["id"]) ?? ""
         let mblogId = stringValue(status["mblogid"]) ?? id
         guard !id.isEmpty || !mblogId.isEmpty else { return nil }
@@ -438,9 +487,12 @@ enum WeiboJsonParser {
         let verifiedType = intValue(user?["verified_type"]) ?? -1
         let verification = parseUserVerification(user)
 
-        let rawText = stringValue(status["text_raw"]) ?? stringValue(status["text"]) ?? ""
+        let rawText = stringValue(status["text_raw"])
+            ?? stringValue(status["raw_text"])
+            ?? stringValue(status["text"])
+            ?? ""
         let htmlText = stringValue(status["text"]) ?? rawText
-        var text = status["text_raw"] != nil ? rawText : stripHtml(htmlText)
+        var text = (status["text_raw"] != nil || status["raw_text"] != nil) ? rawText : stripHtml(htmlText)
         let emoticons = extractEmoticons(from: htmlText)
 
         let isLongText = boolValue(status["isLongText"])
@@ -473,30 +525,59 @@ enum WeiboJsonParser {
         let liked = boolValue(status["favorited_like"]) || (intValue(status["attitudes_status"]) ?? 0) > 0
         let favorited = boolValue(status["favorited"])
 
-        let retweetedDict = status["retweeted_status"] as? [String: Any]
+        let retweetedDict = allowRetweeted ? (status["retweeted_status"] as? [String: Any]) : nil
         let mediaBelongsToRetweeted = retweetedDict.map { shouldAttachMediaToRetweeted(outer: status, retweeted: $0) } ?? false
 
         let retweeted: FeedItem?
         if var rt = retweetedDict {
-            if mediaBelongsToRetweeted && rt["page_info"] == nil, let outerPageInfo = status["page_info"] {
+            // Weibo repost payloads frequently place the original post's video/live page_info
+            // or mix_media_info on the outer status (even without author_mid/mblog_rt_mid).
+            // Always forward missing media to the quoted original post so the video only renders once inside it.
+            if rt["page_info"] == nil && (mediaBelongsToRetweeted || hasVideoOrLivePageInfo(status)),
+               let outerPageInfo = status["page_info"] {
                 rt["page_info"] = outerPageInfo
             }
-            retweeted = parseFeedItem(rt)
+            if !hasMixMediaVideo(rt) && hasMixMediaVideo(status),
+               let outerMix = status["mix_media_info"] {
+                rt["mix_media_info"] = outerMix
+            }
+            if mediaBelongsToRetweeted {
+                if (rt["pic_ids"] as? [Any])?.isEmpty ?? true, let outerPicIds = status["pic_ids"] {
+                    rt["pic_ids"] = outerPicIds
+                }
+                if (rt["pic_infos"] as? [String: Any])?.isEmpty ?? true, let outerPicInfos = status["pic_infos"] {
+                    rt["pic_infos"] = outerPicInfos
+                }
+            }
+            retweeted = parseFeedItem(rt, allowRetweeted: false)
         } else {
             retweeted = nil
         }
 
         let images = mediaBelongsToRetweeted ? [] : parseImages(from: status)
-        let rawMedias = mediaBelongsToRetweeted ? [] : parseMedias(from: status)
-        // Desktop repost payloads frequently duplicate the original post's video page_info
-        // on the outer status. Keep the video only on the quoted original post.
-        let medias: [FeedMedia]
-        if mediaBelongsToRetweeted || (retweeted != nil && !(retweeted?.medias.isEmpty ?? true) && !rawMedias.isEmpty) {
-            medias = []
-        } else {
-            medias = rawMedias
+        // Reposts on Weibo cannot carry their own standalone video alongside a quoted status;
+        // any video attached to the outer status belongs to the quoted original post.
+        let medias: [FeedMedia] = (retweeted != nil || mediaBelongsToRetweeted) ? [] : parseMedias(from: status)
+
+        let rawUrlEntities = parseUrlEntities(from: status)
+        let shouldStripVideoLinks = (retweeted != nil) || !medias.isEmpty
+        var urlEntities = rawUrlEntities
+        if shouldStripVideoLinks {
+            let videoEntities = rawUrlEntities.filter(isVideoUrlEntity)
+            if !videoEntities.isEmpty {
+                urlEntities = rawUrlEntities.filter { !isVideoUrlEntity($0) }
+                for entity in videoEntities {
+                    text = text.replacingOccurrences(of: entity.shortUrl, with: "")
+                    if !entity.displayTitle.isEmpty {
+                        text = text.replacingOccurrences(of: "L\(entity.displayTitle)", with: "")
+                        text = text.replacingOccurrences(of: entity.displayTitle, with: "")
+                    }
+                }
+                text = text
+                    .replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
-        let urlEntities = parseUrlEntities(from: status)
 
         let editCount = intValue(status["edit_count"]) ?? 0
         let isEdited = editCount > 0 || boolValue(status["is_edit"]) || boolValue(status["edited"])
@@ -628,6 +709,66 @@ enum WeiboJsonParser {
         return false
     }
 
+    private static func hasVideoOrLivePageInfo(_ status: [String: Any]) -> Bool {
+        guard let pageInfo = status["page_info"] as? [String: Any] else { return false }
+        let objectType = stringValue(pageInfo["object_type"])?.lowercased() ?? ""
+        let pageType = stringValue(pageInfo["type"])?.lowercased() ?? ""
+        return objectType == "video" || objectType == "live" || pageType == "11" || pageType == "video"
+    }
+
+    private static func hasMixMediaVideo(_ status: [String: Any]) -> Bool {
+        guard let mixInfo = status["mix_media_info"] as? [String: Any],
+              let items = dictArray(mixInfo["items"]) else {
+            return false
+        }
+        return items.contains { stringValue($0["type"])?.lowercased() == "video" }
+    }
+
+    private static func isVideoUrlEntity(_ entity: FeedUrlEntity) -> Bool {
+        let title = entity.displayTitle
+        if title.contains("微博视频") || title.contains("的直播") {
+            return true
+        }
+        let target = entity.targetUrl.lowercased()
+        if target.contains("video.weibo.com") || target.contains("weibo.com/tv/") || target.contains("live.weibo.com") {
+            return true
+        }
+        return false
+    }
+
+    private static func parseMediaCoverDimensions(
+        pageInfo: [String: Any]?,
+        mediaInfo: [String: Any]?
+    ) -> (width: Int?, height: Int?) {
+        if let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any],
+           let w = intValue(bigPic["width"]), let h = intValue(bigPic["height"]), w > 0, h > 0 {
+            return (w, h)
+        }
+        if let pagePic = pageInfo?["page_pic"] as? [String: Any],
+           let w = intValue(pagePic["width"]), let h = intValue(pagePic["height"]), w > 0, h > 0 {
+            return (w, h)
+        }
+        let playbackEntries = dictArray(mediaInfo?["playback_list"])
+            ?? dictArray((mediaInfo?["playback_list"] as? [String: Any])?["play_info"])
+        if let entries = playbackEntries {
+            for entry in entries {
+                let playInfo = (entry["play_info"] as? [String: Any]) ?? entry
+                if let w = intValue(playInfo["width"]), let h = intValue(playInfo["height"]), w > 0, h > 0 {
+                    return (w, h)
+                }
+            }
+        }
+        if let orientation = stringValue(mediaInfo?["video_orientation"])?.lowercased() {
+            if orientation == "vertical" || orientation == "portrait" {
+                return (9, 16)
+            }
+            if orientation == "horizontal" || orientation == "landscape" {
+                return (16, 9)
+            }
+        }
+        return (nil, nil)
+    }
+
     private static func parseMedias(from status: [String: Any]) -> [FeedMedia] {
         let mixVideos = parseMixVideos(from: status)
         if !mixVideos.isEmpty {
@@ -641,7 +782,7 @@ enum WeiboJsonParser {
 
     private static func parseMixVideos(from status: [String: Any]) -> [FeedMedia] {
         guard let mixInfo = status["mix_media_info"] as? [String: Any],
-              let items = mixInfo["items"] as? [[String: Any]] else {
+              let items = dictArray(mixInfo["items"]) else {
             return []
         }
         var result: [FeedMedia] = []
@@ -658,7 +799,7 @@ enum WeiboJsonParser {
                     ?? stringValue((data["page_pic"] as? [String: Any])?["url"])
                     ?? stringValue(((mediaInfo["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any])?["url"])
             )
-            let bigPic = (mediaInfo["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any]
+            let dims = parseMediaCoverDimensions(pageInfo: data, mediaInfo: mediaInfo)
             result.append(FeedMedia(
                 type: .video,
                 title: stringValue(mediaInfo["video_title"]) ?? stringValue(data["content1"]) ?? "微博视频",
@@ -668,8 +809,8 @@ enum WeiboJsonParser {
                 durationSeconds: parseMediaDuration(data, mediaInfo),
                 liveStatus: nil,
                 replayUrl: nil,
-                coverWidth: intValue(bigPic?["width"]),
-                coverHeight: intValue(bigPic?["height"]),
+                coverWidth: dims.width,
+                coverHeight: dims.height,
                 fallbackUrls: Array(candidates.dropFirst())
             ))
         }
@@ -700,7 +841,7 @@ enum WeiboJsonParser {
             ?? stringValue(pageInfo["page_title"])
             ?? (isLive ? "微博直播" : "微博视频")
         let duration = parseMediaDuration(pageInfo, mediaInfo)
-        let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any]
+        let dims = parseMediaCoverDimensions(pageInfo: pageInfo, mediaInfo: mediaInfo)
 
         if isLive {
             let liveStream = normalizeUrl(stringValue(mediaInfo?["live_ld"]) ?? stringValue(mediaInfo?["stream_url"]))
@@ -716,15 +857,22 @@ enum WeiboJsonParser {
                 durationSeconds: liveStatus == 3 ? duration : nil,
                 liveStatus: liveStatus,
                 replayUrl: replayUrl,
-                coverWidth: intValue(bigPic?["width"]),
-                coverHeight: intValue(bigPic?["height"]),
+                coverWidth: dims.width,
+                coverHeight: dims.height,
                 fallbackUrls: [replayUrl, liveStream].compactMap { $0 }.filter { $0 != finalStream }
             )
         }
 
-        let candidates = mediaInfo.map { collectProgressiveVideoCandidates(from: $0) } ?? []
+        let mediaCandidates = mediaInfo.map { collectProgressiveVideoCandidates(from: $0) } ?? []
+        let pageUrlsCandidates: [String]
+        if let urlsDict = pageInfo["urls"] as? [String: Any] {
+            pageUrlsCandidates = ["mp4_1080p_mp4", "mp4_720p_mp4", "mp4_hd_mp4", "mp4_ld_mp4"]
+                .compactMap { normalizeUrl(stringValue(urlsDict[$0])) }
+        } else {
+            pageUrlsCandidates = []
+        }
         let replayUrl = normalizeUrl(stringValue(mediaInfo?["replay_hd"]) ?? stringValue(mediaInfo?["replay_ld"]))
-        let allCandidates = (candidates + [replayUrl].compactMap { $0 }).reduce(into: [String]()) { acc, url in
+        let allCandidates = (mediaCandidates + pageUrlsCandidates + [replayUrl].compactMap { $0 }).reduce(into: [String]()) { acc, url in
             if !url.isEmpty && !acc.contains(url) { acc.append(url) }
         }
         guard let finalStream = allCandidates.first else { return nil }
@@ -738,8 +886,8 @@ enum WeiboJsonParser {
             durationSeconds: duration,
             liveStatus: nil,
             replayUrl: replayUrl,
-            coverWidth: intValue(bigPic?["width"]),
-            coverHeight: intValue(bigPic?["height"]),
+            coverWidth: dims.width,
+            coverHeight: dims.height,
             fallbackUrls: Array(allCandidates.dropFirst())
         )
     }
