@@ -6,6 +6,34 @@ import CryptoKit
 
 final class WeiboImageLoader: @unchecked Sendable {
     static let shared = WeiboImageLoader()
+    static let dynamicCoverPrefix = "weibo-cover://compose?"
+
+    static func makeDynamicCoverRequest(background: String, foreground: String) -> String {
+        var comps = URLComponents()
+        comps.scheme = "weibo-cover"
+        comps.host = "compose"
+        comps.queryItems = [
+            URLQueryItem(name: "background", value: background),
+            URLQueryItem(name: "foreground", value: foreground),
+        ]
+        return comps.string ?? "\(dynamicCoverPrefix)background=\(background)&foreground=\(foreground)"
+    }
+
+    static func parseDynamicCoverLayers(from urlString: String) -> (background: String, foreground: String)? {
+        guard urlString.hasPrefix(dynamicCoverPrefix),
+              let comps = URLComponents(string: urlString),
+              let items = comps.queryItems else {
+            return nil
+        }
+        let bg = items.first(where: { $0.name == "background" })?.value ?? ""
+        let fg = items.first(where: { $0.name == "foreground" })?.value ?? ""
+        guard let bgURL = URL(string: bg), let fgURL = URL(string: fg),
+              let bgScheme = bgURL.scheme?.lowercased(), (bgScheme == "https" || bgScheme == "http"),
+              let fgScheme = fgURL.scheme?.lowercased(), (fgScheme == "https" || fgScheme == "http") else {
+            return nil
+        }
+        return (bg, fg)
+    }
 
     private let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -60,7 +88,7 @@ final class WeiboImageLoader: @unchecked Sendable {
     }
 
     func loadImage(from urlString: String) async -> UIImage? {
-        guard !urlString.isEmpty, let url = URL(string: urlString) else { return nil }
+        guard !urlString.isEmpty else { return nil }
         let stableKey = cacheKey(for: urlString)
         let key = stableKey as NSString
         if let mem = memoryCache.object(forKey: key) {
@@ -73,6 +101,21 @@ final class WeiboImageLoader: @unchecked Sendable {
             cacheInMemory(decoded, forKey: key)
             return decoded
         }
+
+        if let layers = Self.parseDynamicCoverLayers(from: urlString) {
+            guard let composedData = await composeDynamicCoverData(
+                backgroundUrl: layers.background,
+                foregroundUrl: layers.foreground
+            ),
+                  let image = UIImage(data: composedData) else {
+                return nil
+            }
+            cacheInMemory(image, forKey: key)
+            writeDisk(composedData, to: diskURL)
+            return image
+        }
+
+        guard let url = URL(string: urlString) else { return nil }
 
         var request = URLRequest(url: url)
         request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
@@ -97,12 +140,22 @@ final class WeiboImageLoader: @unchecked Sendable {
     }
 
     func fetchRawData(from urlString: String) async throws -> Data {
-        guard let url = URL(string: urlString) else {
-            throw WeiboClientError.invalidURL
-        }
         let diskURL = diskFileURL(for: cacheKey(for: urlString))
         if let diskData = await readDisk(at: diskURL) {
             return diskData
+        }
+        if let layers = Self.parseDynamicCoverLayers(from: urlString) {
+            guard let composedData = await composeDynamicCoverData(
+                backgroundUrl: layers.background,
+                foregroundUrl: layers.foreground
+            ) else {
+                throw WeiboClientError.invalidURL
+            }
+            writeDisk(composedData, to: diskURL)
+            return composedData
+        }
+        guard let url = URL(string: urlString) else {
+            throw WeiboClientError.invalidURL
         }
         var request = URLRequest(url: url)
         request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
@@ -113,6 +166,48 @@ final class WeiboImageLoader: @unchecked Sendable {
         }
         writeDisk(data, to: diskURL)
         return data
+    }
+
+    private func composeDynamicCoverData(backgroundUrl: String, foregroundUrl: String) async -> Data? {
+        async let bgTask = fetchSimpleRemoteImage(from: backgroundUrl)
+        async let fgTask = fetchSimpleRemoteImage(from: foregroundUrl)
+        guard let background = await bgTask, let foreground = await fgTask else {
+            return nil
+        }
+        let maxSide: CGFloat = 2048
+        var canvasSize = background.size
+        guard canvasSize.width > 1, canvasSize.height > 1 else { return nil }
+        let longest = max(canvasSize.width, canvasSize.height)
+        if longest > maxSide {
+            let ratio = maxSide / longest
+            canvasSize = CGSize(width: floor(canvasSize.width * ratio), height: floor(canvasSize.height * ratio))
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+        let composed = renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: canvasSize)
+            UIColor.white.setFill()
+            ctx.fill(rect)
+            background.draw(in: rect)
+            foreground.draw(in: rect)
+        }
+        return composed.pngData() ?? composed.jpegData(compressionQuality: 0.94)
+    }
+
+    private func fetchSimpleRemoteImage(from urlString: String) async -> UIImage? {
+        guard let url = URL(string: urlString) else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
+        request.setValue(WeiboClient.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return UIImage(data: data)
     }
 
     func diskCacheSizeBytes() -> Int64 {

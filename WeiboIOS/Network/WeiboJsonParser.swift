@@ -586,10 +586,10 @@ enum WeiboJsonParser {
 
         let retweeted: FeedItem?
         if var rt = retweetedDict {
-            // Weibo repost payloads frequently place the original post's video/live page_info
-            // or mix_media_info on the outer status (even without author_mid/mblog_rt_mid).
-            // Always forward missing media to the quoted original post so the video only renders once inside it.
-            if rt["page_info"] == nil && (mediaBelongsToRetweeted || hasVideoOrLivePageInfo(status)),
+            // Weibo repost payloads frequently place the original post's video/live page_info,
+            // mix_media_info, pic_infos, or url_struct on the outer status.
+            // Forward missing media & matching url_struct entries to the quoted original post.
+            if rt["page_info"] == nil && (mediaBelongsToRetweeted || hasVideoOrLivePageInfo(status) || hasDynamicCoverPageInfo(status)),
                let outerPageInfo = status["page_info"] {
                 rt["page_info"] = outerPageInfo
             }
@@ -605,19 +605,37 @@ enum WeiboJsonParser {
                     rt["pic_infos"] = outerPicInfos
                 }
             }
+            mergeRetweetedUrlStruct(outer: status, retweeted: &rt, inheritAllFromOuter: mediaBelongsToRetweeted)
             retweeted = parseFeedItem(rt, allowRetweeted: false)
         } else {
             retweeted = nil
         }
 
-        let images = mediaBelongsToRetweeted ? [] : parseImages(from: status)
         // Reposts on Weibo cannot carry their own standalone video alongside a quoted status;
         // any video attached to the outer status belongs to the quoted original post.
         let medias: [FeedMedia] = (retweeted != nil || mediaBelongsToRetweeted) ? [] : parseMedias(from: status)
+        let parsedImages = mediaBelongsToRetweeted ? [] : parseImages(from: status)
+        let images: [FeedImage]
+        if !parsedImages.isEmpty {
+            images = parsedImages
+        } else if !mediaBelongsToRetweeted && medias.isEmpty, let dynamicCover = parseDynamicCover(from: status) {
+            images = [dynamicCover]
+        } else {
+            images = []
+        }
 
-        let rawUrlEntities = parseUrlEntities(from: status)
+        let imageShortUrls = extractImageShortUrls(from: status)
+        let rawUrlEntities = parseUrlEntities(from: status, excludingShortUrls: imageShortUrls)
         let shouldStripVideoLinks = (retweeted != nil) || !medias.isEmpty
         var urlEntities = rawUrlEntities
+        if !imageShortUrls.isEmpty {
+            for shortUrl in imageShortUrls {
+                text = text.replacingOccurrences(of: shortUrl, with: "")
+            }
+            text = text
+                .replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if shouldStripVideoLinks {
             let videoEntities = rawUrlEntities.filter(isVideoUrlEntity)
             if !videoEntities.isEmpty {
@@ -827,6 +845,165 @@ enum WeiboJsonParser {
         return order.compactMap { grouped[$0] }
     }
 
+    private static func hasDynamicCoverPageInfo(_ status: [String: Any]) -> Bool {
+        parseDynamicCover(from: status) != nil
+    }
+
+    private static func mergeRetweetedUrlStruct(
+        outer: [String: Any],
+        retweeted: inout [String: Any],
+        inheritAllFromOuter: Bool
+    ) {
+        guard let outerStruct = outer["url_struct"] as? [[String: Any]], !outerStruct.isEmpty else {
+            return
+        }
+        let existingStruct = (retweeted["url_struct"] as? [[String: Any]]) ?? []
+        var merged = existingStruct
+        var existingShortUrls = Set(existingStruct.compactMap { stringValue($0["short_url"]) })
+
+        let rtText = [
+            stringValue(retweeted["text"]),
+            stringValue(retweeted["text_raw"]),
+            stringValue(retweeted["raw_text"]),
+        ].compactMap { $0 }.joined(separator: "\n")
+        let inheritAll = inheritAllFromOuter && existingStruct.isEmpty
+
+        for entity in outerStruct {
+            guard let shortUrl = stringValue(entity["short_url"]), !shortUrl.isEmpty else { continue }
+            if existingShortUrls.contains(shortUrl) { continue }
+            if inheritAll || rtText.contains(shortUrl) {
+                merged.append(entity)
+                existingShortUrls.insert(shortUrl)
+            }
+        }
+        if !merged.isEmpty {
+            retweeted["url_struct"] = merged
+        }
+    }
+
+    private static func extractRemoteHttpUrl(_ raw: Any?) -> String? {
+        let candidate: String?
+        if let str = stringValue(raw) {
+            candidate = str
+        } else if let dict = raw as? [String: Any] {
+            candidate = stringValue(dict["url"])
+        } else {
+            candidate = nil
+        }
+        guard let normalized = normalizeUrl(candidate),
+              normalized.hasPrefix("https://") || normalized.hasPrefix("http://") else {
+            return nil
+        }
+        return normalized
+    }
+
+    /// Parses celebrity/activity dynamic cover cards (e.g. `card_type == 107` or `card_info.page_info.pic_info`),
+    /// matching Android's `WeiboJsonParser.parseDynamicCover` + `DynamicCoverImage` two-layer compositing.
+    private static func parseDynamicCover(from status: [String: Any]) -> FeedImage? {
+        guard let page = status["page_info"] as? [String: Any] else { return nil }
+        let objectType = stringValue(page["object_type"])?.lowercased() ?? ""
+        if objectType == "video" || objectType == "live" || objectType == "audio" {
+            return nil
+        }
+
+        let card = page["card_info"] as? [String: Any]
+        let cardType = stringValue(card?["card_type"]) ?? ""
+        let subType = stringValue(card?["sub_type"]) ?? ""
+        let nestedPage = card?["page_info"] as? [String: Any]
+        let picture = (nestedPage?["pic_info"] as? [String: Any]) ?? (page["pic_info"] as? [String: Any])
+
+        if card == nil && picture == nil {
+            return nil
+        }
+        if let card, cardType != "107" && picture == nil {
+            // Also check if card_info itself holds a large poster pic_url for star/activity cards
+            let hasPosterInfo = (card["pic_info"] as? [String: Any]) != nil
+            if !hasPosterInfo {
+                return nil
+            }
+        }
+
+        let effectivePicture = picture ?? (card?["pic_info"] as? [String: Any])
+        let picBig = effectivePicture?["pic_big"] as? [String: Any]
+        let picMiddle = effectivePicture?["pic_middle"] as? [String: Any]
+        let sizeDict = picBig ?? picMiddle ?? (page["page_pic"] as? [String: Any])
+
+        let resolvedUrl: String?
+        if let directPagePic = extractRemoteHttpUrl(page["page_pic"]) {
+            resolvedUrl = directPagePic
+        } else {
+            let background = extractRemoteHttpUrl(picBig?["url"])
+                ?? extractRemoteHttpUrl(picMiddle?["url"])
+            let foreground = extractRemoteHttpUrl(card?["pic_url"])
+            if let bg = background, let fg = foreground {
+                resolvedUrl = WeiboImageLoader.makeDynamicCoverRequest(background: bg, foreground: fg)
+            } else if let fg = foreground, cardType == "107" && (subType == "0" || subType.isEmpty) {
+                resolvedUrl = fg
+            } else if let bg = background {
+                resolvedUrl = bg
+            } else {
+                resolvedUrl = nil
+            }
+        }
+
+        guard let finalUrl = resolvedUrl, !finalUrl.isEmpty else { return nil }
+        let pageId = stringValue(page["page_id"]) ?? stringValue(status["idstr"]) ?? stringValue(status["id"]) ?? UUID().uuidString
+        return FeedImage(
+            id: "dynamic-cover:\(pageId)",
+            thumbnailUrl: finalUrl,
+            largeUrl: finalUrl,
+            livePhotoVideoUrl: nil,
+            width: intValue(sizeDict?["width"]),
+            height: intValue(sizeDict?["height"]),
+            type: "dynamic-cover"
+        )
+    }
+
+    private static func parseImagesFromUrlStruct(from status: [String: Any]) -> [FeedImage] {
+        guard let urlStruct = status["url_struct"] as? [[String: Any]], !urlStruct.isEmpty else {
+            return []
+        }
+        let sourceText = stringValue(status["text_raw"])
+            ?? stringValue(status["raw_text"])
+            ?? stringValue(status["text"])
+            ?? ""
+        var result: [FeedImage] = []
+        for entity in urlStruct {
+            guard let picInfos = entity["pic_infos"] as? [String: [String: Any]], !picInfos.isEmpty else {
+                continue
+            }
+            let picIds = (entity["pic_ids"] as? [String]) ?? Array(picInfos.keys)
+            guard !picIds.isEmpty else { continue }
+            if let shortUrl = stringValue(entity["short_url"]), !shortUrl.isEmpty, !sourceText.isEmpty, !sourceText.contains(shortUrl) {
+                continue
+            }
+            for pid in picIds {
+                guard let info = picInfos[pid],
+                      let img = feedImage(fromPicInfo: info, pid: pid) else {
+                    continue
+                }
+                result.append(img)
+            }
+        }
+        return result
+    }
+
+    private static func extractImageShortUrls(from status: [String: Any]) -> Set<String> {
+        guard let urlStruct = status["url_struct"] as? [[String: Any]], !urlStruct.isEmpty else {
+            return []
+        }
+        var shortUrls: Set<String> = []
+        for entity in urlStruct {
+            guard let picInfos = entity["pic_infos"] as? [String: [String: Any]], !picInfos.isEmpty,
+                  let picIds = entity["pic_ids"] as? [String], !picIds.isEmpty,
+                  let shortUrl = stringValue(entity["short_url"]), !shortUrl.isEmpty else {
+                continue
+            }
+            shortUrls.insert(shortUrl)
+        }
+        return shortUrls
+    }
+
     private static func parseImages(from status: [String: Any]) -> [FeedImage] {
         var fromStatus: [FeedImage] = []
         // Desktop AJAX pic_infos
@@ -843,7 +1020,11 @@ enum WeiboJsonParser {
 
         // Mixed media images (often carry Live Photo video metadata alongside pic_infos)
         let fromMixMedia = parseMixMediaImages(from: status)
-        let combined = fromMixMedia.isEmpty ? fromStatus : (fromMixMedia + fromStatus)
+        // Images embedded in url_struct entities (e.g. "查看图片" or inline photo cards)
+        let fromUrlStruct = parseImagesFromUrlStruct(from: status)
+        let combined = fromMixMedia.isEmpty
+            ? (fromStatus + fromUrlStruct)
+            : (fromMixMedia + fromStatus + fromUrlStruct)
         if !combined.isEmpty {
             return mergeDuplicateFeedImages(combined)
         }
@@ -933,11 +1114,23 @@ enum WeiboJsonParser {
         pageInfo: [String: Any]?,
         mediaInfo: [String: Any]?
     ) -> (width: Int?, height: Int?) {
+        // Match Android's parseMediaCoverDimensions: preserve the cover's own natural aspect ratio before playback,
+        // then smoothly animate to the real video track dimensions (or cropped pillarbox ratio) once playback starts.
+        if let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any],
+           let w = intValue(bigPic["width"]), let h = intValue(bigPic["height"]), w > 0, h > 0 {
+            return (w, h)
+        }
+        if let pagePic = pageInfo?["page_pic"] as? [String: Any],
+           let w = intValue(pagePic["width"]), let h = intValue(pagePic["height"]), w > 0, h > 0 {
+            return (w, h)
+        }
         let orientation = stringValue(mediaInfo?["video_orientation"])?.lowercased()
-        let isExplicitPortrait = (orientation == "vertical" || orientation == "portrait")
-
-        // Prefer real video stream dimensions from playback_list first so landscape cropped covers
-        // do not force portrait videos into wide letterboxed containers.
+        if orientation == "vertical" || orientation == "portrait" {
+            return (9, 16)
+        }
+        if orientation == "horizontal" || orientation == "landscape" {
+            return (16, 9)
+        }
         let playbackEntries = dictArray(mediaInfo?["playback_list"])
             ?? dictArray((mediaInfo?["playback_list"] as? [String: Any])?["play_info"])
         if let entries = playbackEntries {
@@ -949,24 +1142,6 @@ enum WeiboJsonParser {
                     return (w, h)
                 }
             }
-        }
-        if let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any],
-           let w = intValue(bigPic["width"]), let h = intValue(bigPic["height"]), w > 0, h > 0 {
-            if !(isExplicitPortrait && w > h) {
-                return (w, h)
-            }
-        }
-        if let pagePic = pageInfo?["page_pic"] as? [String: Any],
-           let w = intValue(pagePic["width"]), let h = intValue(pagePic["height"]), w > 0, h > 0 {
-            if !(isExplicitPortrait && w > h) {
-                return (w, h)
-            }
-        }
-        if isExplicitPortrait {
-            return (9, 16)
-        }
-        if orientation == "horizontal" || orientation == "landscape" {
-            return (16, 9)
         }
         return (nil, nil)
     }
@@ -1202,11 +1377,20 @@ enum WeiboJsonParser {
         return nil
     }
 
-    private static func parseUrlEntities(from status: [String: Any]) -> [FeedUrlEntity] {
+    private static func parseUrlEntities(
+        from status: [String: Any],
+        excludingShortUrls: Set<String> = []
+    ) -> [FeedUrlEntity] {
         guard let urls = status["url_struct"] as? [[String: Any]] else { return [] }
         return urls.compactMap { entry in
             guard let shortUrl = stringValue(entry["short_url"]),
-                  let target = normalizeUrl(stringValue(entry["long_url"]) ?? stringValue(entry["ori_url"]) ?? shortUrl) else {
+                  !excludingShortUrls.contains(shortUrl),
+                  let target = normalizeUrl(
+                      stringValue(entry["h5_target_url"])
+                          ?? stringValue(entry["long_url"])
+                          ?? stringValue(entry["ori_url"])
+                          ?? shortUrl
+                  ) else {
                 return nil
             }
             let title = stringValue(entry["url_title"]) ?? "网页链接"

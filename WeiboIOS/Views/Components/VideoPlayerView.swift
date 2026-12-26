@@ -2,6 +2,7 @@ import SwiftUI
 import AVKit
 import AVFoundation
 import CoreVideo
+import QuartzCore
 import Observation
 
 // MARK: - Shared Inline Playback Manager
@@ -253,6 +254,69 @@ private final class PlayerLayerUIView: UIView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Disable CoreAnimation's implicit 0.25s layer animation so the video surface stays
+        // frame-locked to SwiftUI's 380ms Animatable aspect/crop transition at 60/120Hz.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Android-Matching Continuous Animatable Video Frame Layout (380ms FastOutSlowIn)
+
+private struct VideoAspectFrameLayout: Layout {
+    let widthFraction: CGFloat
+    let aspectRatio: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let containerWidth = max(proposal.width ?? 340, 120)
+        let clampedFraction = min(max(widthFraction, 0.35), 1.0)
+        let clampedRatio = min(max(aspectRatio, 0.42), 2.35)
+        let width = containerWidth * clampedFraction
+        let height = width / clampedRatio
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let subProposal = ProposedViewSize(width: bounds.width, height: bounds.height)
+        for subview in subviews {
+            subview.place(at: bounds.origin, anchor: .topLeading, proposal: subProposal)
+        }
+    }
+}
+
+private struct AnimatableVideoAspectContainer<Content: View>: View, Animatable {
+    var widthFraction: CGFloat
+    var aspectRatio: CGFloat
+    let content: Content
+
+    init(
+        widthFraction: CGFloat,
+        aspectRatio: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.widthFraction = widthFraction
+        self.aspectRatio = aspectRatio
+        self.content = content()
+    }
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(widthFraction, aspectRatio) }
+        set {
+            widthFraction = newValue.first
+            aspectRatio = newValue.second
+        }
+    }
+
+    var body: some View {
+        VideoAspectFrameLayout(widthFraction: widthFraction, aspectRatio: aspectRatio) {
+            content
+        }
+    }
 }
 
 private struct InlinePlayerSurfaceView: UIViewRepresentable {
@@ -384,6 +448,8 @@ struct InlineVideoPlayerCard: View {
         manager.activePlaybackId == playbackId
     }
 
+    private static let aspectAnimation = Animation.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.38)
+
     private var rawVideoAspectRatio: CGFloat {
         if let size = measuredVideoSize, size.width > 1, size.height > 1 {
             return size.width / size.height
@@ -396,6 +462,18 @@ struct InlineVideoPlayerCard: View {
         return min(max(raw, 0.42), 2.35)
     }
 
+    /// Matches Android's `singleImageFeedLayout` / `feedVideoFeedLayout`:
+    /// widthFraction = 1.0 when height <= maxHeight, otherwise maxHeightFraction * aspectRatio.
+    private var targetWidthFraction: CGFloat {
+        let maxHeightFraction: CGFloat = isQuoted ? 0.88 : 1.0
+        let ratio = effectiveAspectRatio
+        let heightAtFullWidth = 1.0 / ratio
+        if heightAtFullWidth <= maxHeightFraction {
+            return 1.0
+        }
+        return min(max(maxHeightFraction * ratio, 0.38), 1.0)
+    }
+
     private var activeVideoGravity: AVLayerVideoGravity {
         if detectedContentAspect != nil {
             return .resizeAspectFill
@@ -403,120 +481,114 @@ struct InlineVideoPlayerCard: View {
         return abs(effectiveAspectRatio - rawVideoAspectRatio) < 0.08 ? .resizeAspectFill : .resizeAspect
     }
 
-    @ViewBuilder
-    private var sizedSurfacePlaceholder: some View {
-        let ratio = effectiveAspectRatio
-        if ratio < 1.0 {
-            // Portrait video: cap max height and match exact video aspect ratio (zero side black bars),
-            // matching Android's feedVideoFeedLayout proportion rule.
-            let maxHeight: CGFloat = isQuoted ? 286 : 344
-            Color.black
-                .aspectRatio(ratio, contentMode: .fit)
-                .frame(maxWidth: maxHeight * ratio)
-        } else {
-            // Landscape / square video: fill container width at exact video aspect ratio.
-            Color.black
-                .aspectRatio(ratio, contentMode: .fit)
-        }
-    }
-
     var body: some View {
-        sizedSurfacePlaceholder
-            .overlay {
-                ZStack {
-                    if isActive, let player {
-                        if !isVideoFrameReady, let cover = activeMedia.coverUrl {
-                            Color.clear
-                                .overlay {
-                                    WeiboRemoteImage(urlString: cover, contentMode: .fill)
-                                }
-                                .clipped()
-                                .allowsHitTesting(false)
-                        }
+        AnimatableVideoAspectContainer(
+            widthFraction: targetWidthFraction,
+            aspectRatio: effectiveAspectRatio
+        ) {
+            ZStack {
+                Color.black
 
-                        InlinePlayerSurfaceView(
-                            player: player,
-                            videoGravity: activeVideoGravity,
-                            onReadyForDisplay: {
+                if isActive, let player {
+                    InlinePlayerSurfaceView(
+                        player: player,
+                        videoGravity: activeVideoGravity,
+                        onReadyForDisplay: {
+                            withAnimation(.easeOut(duration: 0.16)) {
                                 isVideoFrameReady = true
                             }
-                        )
-                        .opacity(isVideoFrameReady ? 1 : 0.01)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            toggleControlsVisibility()
                         }
-
-                        if showBufferingIndicator && errorMessage == nil {
-                            ProgressView()
-                                .tint(.white)
-                                .scaleEffect(1.0)
-                                .padding(12)
-                                .background(.black.opacity(0.42), in: Circle())
-                                .allowsHitTesting(false)
-                        }
-
-                        if let errorMessage {
-                            VStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 22))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                Text(errorMessage)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                HStack(spacing: 12) {
-                                    Button("重试") {
-                                        startPlayback(resetCandidates: true)
-                                    }
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 6)
-                                    .background(theme.accentColor, in: Capsule())
-
-                                    Button("全屏尝试") {
-                                        stopPlayback()
-                                        onOpenFullscreen(activeMedia)
-                                    }
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(.white.opacity(0.22), in: Capsule())
-                                }
-                            }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(.black.opacity(0.65))
-                        } else if showControls {
-                            inlineControlsOverlay
-                                .transition(.opacity)
-                        }
-                    } else {
-                        posterOverlay
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        toggleControlsVisibility()
                     }
+
+                    // Keep clean static cover above surface until first video frame renders, then cross-fade out
+                    // (matching Android's AnimatedVisibility exit = fadeOut(120ms)).
+                    if !isVideoFrameReady, let cover = activeMedia.coverUrl {
+                        Color.clear
+                            .overlay {
+                                WeiboRemoteImage(urlString: cover, contentMode: .fill)
+                            }
+                            .clipped()
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+
+                    if showBufferingIndicator && errorMessage == nil {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.0)
+                            .padding(12)
+                            .background(.black.opacity(0.42), in: Circle())
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+
+                    if let errorMessage {
+                        VStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 22))
+                                .foregroundStyle(.white.opacity(0.9))
+                            Text(errorMessage)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                            HStack(spacing: 12) {
+                                Button("重试") {
+                                    startPlayback(resetCandidates: true)
+                                }
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(theme.accentColor, in: Capsule())
+
+                                Button("全屏尝试") {
+                                    stopPlayback()
+                                    onOpenFullscreen(activeMedia)
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.white.opacity(0.22), in: Capsule())
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.black.opacity(0.65))
+                    } else if showControls {
+                        inlineControlsOverlay
+                            .transition(.opacity)
+                    }
+                } else {
+                    posterOverlay
+                        .transition(.opacity)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .animation(.easeInOut(duration: 0.32), value: effectiveAspectRatio)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onChange(of: media.id) { _, _ in
-                activeMedia = media
-                measuredVideoSize = manager.cachedDimensions(for: media)
-                detectedContentAspect = manager.cachedContentAspectRatio(for: media)
-                duration = Double(media.durationSeconds ?? 0)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .animation(Self.aspectAnimation, value: effectiveAspectRatio)
+        .animation(Self.aspectAnimation, value: targetWidthFraction)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: media.id) { _, _ in
+            activeMedia = media
+            measuredVideoSize = manager.cachedDimensions(for: media)
+            detectedContentAspect = manager.cachedContentAspectRatio(for: media)
+            duration = Double(media.durationSeconds ?? 0)
+        }
+        .onChange(of: manager.activePlaybackId) { _, newValue in
+            if newValue != playbackId && player != nil {
+                cleanupPlayer()
             }
-            .onChange(of: manager.activePlaybackId) { _, newValue in
-                if newValue != playbackId && player != nil {
-                    cleanupPlayer()
-                }
+        }
+        .onDisappear {
+            if isActive || player != nil {
+                stopPlayback()
             }
-            .onDisappear {
-                if isActive || player != nil {
-                    stopPlayback()
-                }
-            }
+        }
     }
 
     // MARK: - Poster State
@@ -748,7 +820,9 @@ struct InlineVideoPlayerCard: View {
            abs(existing.height - size.height) < 1 {
             return
         }
-        measuredVideoSize = size
+        withAnimation(Self.aspectAnimation) {
+            measuredVideoSize = size
+        }
         manager.recordDimensions(size, for: activeMedia)
     }
 
@@ -776,7 +850,7 @@ struct InlineVideoPlayerCard: View {
         }
         blackBarProbeTask?.cancel()
         blackBarProbeTask = Task {
-            let probeDelaysMs: [Int] = [300, 700, 1100]
+            let probeDelaysMs: [Int] = [120, 450, 950]
             for delayMs in probeDelaysMs {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled else { return }
@@ -813,7 +887,9 @@ struct InlineVideoPlayerCard: View {
                     return
                 case .croppedAspect(let croppedRatio):
                     await MainActor.run {
-                        self.detectedContentAspect = croppedRatio
+                        withAnimation(Self.aspectAnimation) {
+                            self.detectedContentAspect = croppedRatio
+                        }
                         self.manager.recordContentAspectRatio(croppedRatio, for: self.activeMedia)
                         item.remove(output)
                         if self.videoOutput === output { self.videoOutput = nil }
@@ -830,10 +906,12 @@ struct InlineVideoPlayerCard: View {
 
     private func startPlayback(resetCandidates: Bool) {
         InlineVideoPlaybackManager.configureAudioSession()
-        manager.activate(playbackId)
-        errorMessage = nil
-        // Match Android: start cleanly with all inline overlay buttons hidden; tap once to reveal.
-        showControls = false
+        withAnimation(.easeOut(duration: 0.18)) {
+            manager.activate(playbackId)
+            errorMessage = nil
+            // Match Android: start cleanly with all inline overlay buttons hidden; tap once to reveal.
+            showControls = false
+        }
         hideControlsTask?.cancel()
         hideControlsTask = nil
 
