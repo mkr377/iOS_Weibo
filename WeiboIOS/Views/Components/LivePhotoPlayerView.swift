@@ -449,19 +449,25 @@ struct LivePhotoOverlayPlayer: View {
     }
 }
 
-// MARK: - Native UIKit Gesture Overlay (Immediate 300ms Long-Press Matching Android)
+// MARK: - Native UIKit Gesture Overlay (Immediate 300ms Long-Press + Direction-Locked Vertical Dismiss)
 
 struct GalleryTouchOverlay: UIViewRepresentable {
     var longPressDuration: TimeInterval = 0.30
+    var canVerticalDismiss: () -> Bool = { false }
     let onSingleTap: () -> Void
     let onDoubleTap: () -> Void
     let onLongPressBegan: () -> Void
+    var onVerticalDragChanged: ((CGSize) -> Void)? = nil
+    var onVerticalDragEnded: ((CGSize, CGPoint) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            canVerticalDismiss: canVerticalDismiss,
             onSingleTap: onSingleTap,
             onDoubleTap: onDoubleTap,
-            onLongPressBegan: onLongPressBegan
+            onLongPressBegan: onLongPressBegan,
+            onVerticalDragChanged: onVerticalDragChanged,
+            onVerticalDragEnded: onVerticalDragEnded
         )
     }
 
@@ -469,6 +475,14 @@ struct GalleryTouchOverlay: UIViewRepresentable {
         let view = UIView()
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = true
+
+        let verticalPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleVerticalPan(_:))
+        )
+        verticalPan.maximumNumberOfTouches = 1
+        verticalPan.cancelsTouchesInView = false
+        verticalPan.delegate = context.coordinator
 
         let longPress = UILongPressGestureRecognizer(
             target: context.coordinator,
@@ -497,34 +511,49 @@ struct GalleryTouchOverlay: UIViewRepresentable {
         singleTap.require(toFail: longPress)
         singleTap.delegate = context.coordinator
 
+        view.addGestureRecognizer(verticalPan)
         view.addGestureRecognizer(longPress)
         view.addGestureRecognizer(doubleTap)
         view.addGestureRecognizer(singleTap)
+        context.coordinator.verticalPanRecognizer = verticalPan
         context.coordinator.longPressRecognizer = longPress
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.canVerticalDismiss = canVerticalDismiss
         context.coordinator.onSingleTap = onSingleTap
         context.coordinator.onDoubleTap = onDoubleTap
         context.coordinator.onLongPressBegan = onLongPressBegan
+        context.coordinator.onVerticalDragChanged = onVerticalDragChanged
+        context.coordinator.onVerticalDragEnded = onVerticalDragEnded
         context.coordinator.longPressRecognizer?.minimumPressDuration = longPressDuration
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var canVerticalDismiss: () -> Bool
         var onSingleTap: () -> Void
         var onDoubleTap: () -> Void
         var onLongPressBegan: () -> Void
+        var onVerticalDragChanged: ((CGSize) -> Void)?
+        var onVerticalDragEnded: ((CGSize, CGPoint) -> Void)?
+        weak var verticalPanRecognizer: UIPanGestureRecognizer?
         weak var longPressRecognizer: UILongPressGestureRecognizer?
 
         init(
+            canVerticalDismiss: @escaping () -> Bool,
             onSingleTap: @escaping () -> Void,
             onDoubleTap: @escaping () -> Void,
-            onLongPressBegan: @escaping () -> Void
+            onLongPressBegan: @escaping () -> Void,
+            onVerticalDragChanged: ((CGSize) -> Void)?,
+            onVerticalDragEnded: ((CGSize, CGPoint) -> Void)?
         ) {
+            self.canVerticalDismiss = canVerticalDismiss
             self.onSingleTap = onSingleTap
             self.onDoubleTap = onDoubleTap
             self.onLongPressBegan = onLongPressBegan
+            self.onVerticalDragChanged = onVerticalDragChanged
+            self.onVerticalDragEnded = onVerticalDragEnded
         }
 
         @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
@@ -544,11 +573,46 @@ struct GalleryTouchOverlay: UIViewRepresentable {
             onLongPressBegan()
         }
 
+        @objc func handleVerticalPan(_ gesture: UIPanGestureRecognizer) {
+            let translation = gesture.translation(in: gesture.view)
+            let velocity = gesture.velocity(in: gesture.view)
+            let size = CGSize(width: translation.x, height: translation.y)
+            switch gesture.state {
+            case .began, .changed:
+                onVerticalDragChanged?(size)
+            case .ended, .cancelled, .failed:
+                onVerticalDragEnded?(size, velocity)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === verticalPanRecognizer {
+                guard canVerticalDismiss(),
+                      onVerticalDragChanged != nil,
+                      let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                    return false
+                }
+                let velocity = pan.velocity(in: pan.view)
+                let translation = pan.translation(in: pan.view)
+                let dy = abs(velocity.y) > 5 ? abs(velocity.y) : abs(translation.y)
+                let dx = abs(velocity.x) > 5 ? abs(velocity.x) : abs(translation.x)
+                // Only claim unmistakably vertical drags so TabView horizontal paging stays instant.
+                return dy > dx * 1.15 && (abs(velocity.y) > 10 || abs(translation.y) > 4)
+            }
+            return true
+        }
+
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // Allow TabView horizontal paging, vertical drag-to-dismiss, and pinch-to-zoom to cooperate smoothly.
+            // Once vertical dismiss claims the touch, lock out TabView horizontal scrolling so the image doesn't wobble sideways.
+            if gestureRecognizer === verticalPanRecognizer || otherGestureRecognizer === verticalPanRecognizer {
+                return false
+            }
+            // Allow TabView horizontal paging, double-tap, long-press, and pinch-to-zoom to cooperate smoothly.
             return true
         }
     }

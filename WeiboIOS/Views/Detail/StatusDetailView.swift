@@ -35,7 +35,6 @@ struct StatusDetailView: View {
     @State private var likesPage: Int? = 1
     @State private var isLoadingLikes = false
 
-    @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @State private var composeMode: ComposeMode?
 
@@ -84,7 +83,6 @@ struct StatusDetailView: View {
                                         tabNavigation.pop()
                                         coordinator.openTopicSearch(name)
                                     },
-                                    onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                                     onPlayVideo: { playingMedia = $0 }
                                 )
 
@@ -115,9 +113,6 @@ struct StatusDetailView: View {
             bottomComposerBar
         }
         .toolbar(.hidden, for: .navigationBar)
-        .fullScreenCover(item: $gallerySelection) { sel in
-            ImageGalleryView(images: sel.images, initialIndex: sel.index)
-        }
         .fullScreenCover(item: $playingMedia) { media in
             VideoPlayerSheetView(media: media)
         }
@@ -297,7 +292,6 @@ struct StatusDetailView: View {
                         statusAuthorId: item.authorId,
                         showLikes: theme.showCommentLikes,
                         onTapAuthor: { tabNavigation.push(.profile($0)) },
-                        onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                         onReply: { composeMode = .comment(item, replyTo: comment) }
                     )
                     Divider()
@@ -337,7 +331,6 @@ struct StatusDetailView: View {
                         statusAuthorId: item.authorId,
                         showLikes: false,
                         onTapAuthor: { tabNavigation.push(.profile($0)) },
-                        onTapImage: { _, _ in },
                         onReply: {}
                     )
                     Divider()
@@ -546,11 +539,12 @@ private struct DetailCommentRow: View {
     let statusAuthorId: String
     let showLikes: Bool
     let onTapAuthor: (String) -> Void
-    let onTapImage: ([FeedImage], Int) -> Void
     let onReply: () -> Void
 
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(ThemeSettings.self) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @State private var boundsCollector = GalleryBoundsCollector(cornerRadius: 8)
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -602,7 +596,18 @@ private struct DetailCommentRow: View {
                             WeiboRemoteImage(urlString: img.thumbnailUrl, contentMode: .fill)
                                 .frame(width: 88, height: 88)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .onTapGesture { onTapImage(comment.images, idx) }
+                                .trackGallerySource(
+                                    collector: boundsCollector,
+                                    index: idx,
+                                    isHidden: coordinator.isGallerySourceHidden(groupId: boundsCollector.groupId, index: idx)
+                                )
+                                .onTapGesture {
+                                    coordinator.openGallery(
+                                        images: comment.images,
+                                        index: idx,
+                                        sourceCollector: boundsCollector
+                                    )
+                                }
                         }
                     }
                     .padding(.top, 2)

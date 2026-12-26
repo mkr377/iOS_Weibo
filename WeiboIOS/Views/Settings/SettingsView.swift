@@ -642,6 +642,24 @@ struct SettingsView: View {
         }
     }
 
+    private var appVersionLabel: String {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let buildVersion = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch (shortVersion.isEmpty, buildVersion.isEmpty) {
+        case (false, false):
+            return "\(shortVersion) (Build \(buildVersion))"
+        case (false, true):
+            return shortVersion
+        case (true, false):
+            return "Build \(buildVersion)"
+        case (true, true):
+            return "未知"
+        }
+    }
+
     private var aboutCard: some View {
         settingsCard {
             HStack(spacing: 12) {
@@ -654,7 +672,7 @@ struct SettingsView: View {
                     Text("微博 iOS 极简版")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(AppPalette.primaryText(colorScheme))
-                    Text("版本 1.0.0 · 登录凭证仅存于本机钥匙串")
+                    Text("版本 \(appVersionLabel) · 登录凭证仅存于本机钥匙串")
                         .font(.system(size: 12))
                         .foregroundStyle(AppPalette.secondaryText(colorScheme))
                 }

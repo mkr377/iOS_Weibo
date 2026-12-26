@@ -15,6 +15,9 @@ final class AppCoordinator {
     var showLoginSheet: Bool = false
     var addingSecondaryAccount: Bool = false
 
+    var galleryPresentation: GalleryPresentation?
+    var hiddenGallerySource: GallerySourceIdentity?
+
     var pendingSearchTopic: String?
     var homeScrollToTopTrigger: Int = 0
     var homeRefreshTrigger: Int = 0
@@ -59,6 +62,50 @@ final class AppCoordinator {
     func openLogin(addingSecondary: Bool = false) {
         addingSecondaryAccount = addingSecondary
         showLoginSheet = true
+    }
+
+    func openGallery(
+        images: [FeedImage],
+        index: Int,
+        sourceCollector: GalleryBoundsCollector? = nil,
+        cornerRadius: CGFloat? = nil
+    ) {
+        guard !images.isEmpty else { return }
+        let clampedIndex = min(max(index, 0), images.count - 1)
+        InlineVideoPlaybackManager.shared.stopAll()
+        if timelineMenuExpanded {
+            timelineMenuExpanded = false
+        }
+        let initialRect = sourceCollector?.currentGlobalFrame(for: clampedIndex)
+        let radius = cornerRadius ?? sourceCollector?.cornerRadius ?? 8
+        galleryPresentation = GalleryPresentation(
+            images: images,
+            initialIndex: clampedIndex,
+            sourceCollector: sourceCollector,
+            initialSourceRect: initialRect,
+            sourceCornerRadius: radius
+        )
+    }
+
+    func setHiddenGallerySource(groupId: String?, index: Int?) {
+        if let groupId, let index {
+            let next = GallerySourceIdentity(groupId: groupId, index: index)
+            if hiddenGallerySource != next {
+                hiddenGallerySource = next
+            }
+        } else if hiddenGallerySource != nil {
+            hiddenGallerySource = nil
+        }
+    }
+
+    func isGallerySourceHidden(groupId: String, index: Int) -> Bool {
+        hiddenGallerySource?.groupId == groupId && hiddenGallerySource?.index == index
+    }
+
+    func finishGalleryDismiss(id: UUID) {
+        guard galleryPresentation?.id == id else { return }
+        hiddenGallerySource = nil
+        galleryPresentation = nil
     }
 
     func showToast(_ rawMessage: String, isLoggedIn: Bool = true, allowWhenSignedOut: Bool = false) {
@@ -108,6 +155,8 @@ final class AppCoordinator {
         timelineMenuExpanded = false
         isTabBarHiddenByScroll = false
         tabNavDepth = [:]
+        galleryPresentation = nil
+        hiddenGallerySource = nil
         if let uid, !uid.isEmpty {
             customGroups = TimelineCacheStore.shared.readGroups(uid: uid)
         } else {

@@ -161,7 +161,7 @@ struct FeedCardView: View {
                 ImageGridView(
                     images: item.images,
                     quality: theme.thumbnailQuality,
-                    onTap: { idx in onTapImage?(item.images, idx) }
+                    onTap: onTapImage.map { callback in { idx in callback(item.images, idx) } }
                 )
             }
 
@@ -199,7 +199,7 @@ struct FeedCardView: View {
                         ImageGridView(
                             images: rt.images,
                             quality: theme.thumbnailQuality,
-                            onTap: { idx in onTapImage?(rt.images, idx) }
+                            onTap: onTapImage.map { callback in { idx in callback(rt.images, idx) } }
                         )
                     }
 
@@ -377,13 +377,35 @@ struct FeedLocationCapsule: View {
 struct ImageGridView: View {
     let images: [FeedImage]
     let quality: FeedThumbnailQuality
-    let onTap: (Int) -> Void
+    var onTap: ((Int) -> Void)? = nil
 
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.colorScheme) private var colorScheme
+    @State private var boundsCollector: GalleryBoundsCollector
     @State private var playingLiveIndex: Int? = nil
     @State private var livePlayToken: Int = 0
 
+    init(
+        images: [FeedImage],
+        quality: FeedThumbnailQuality,
+        onTap: ((Int) -> Void)? = nil
+    ) {
+        self.images = images
+        self.quality = quality
+        self.onTap = onTap
+        _boundsCollector = State(initialValue: GalleryBoundsCollector(cornerRadius: images.count == 1 ? 10 : 8))
+    }
+
     private var playbackManager: InlineVideoPlaybackManager { InlineVideoPlaybackManager.shared }
+
+    private func openImage(at index: Int) {
+        boundsCollector.cornerRadius = images.count == 1 ? 10 : 8
+        if let onTap {
+            onTap(index)
+        } else {
+            coordinator.openGallery(images: images, index: index, sourceCollector: boundsCollector)
+        }
+    }
 
     private var columns: [GridItem] {
         let count = images.count == 4 ? 2 : min(3, max(1, images.count))
@@ -445,15 +467,21 @@ struct ImageGridView: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .trackGallerySource(
+                        collector: boundsCollector,
+                        index: 0,
+                        isHidden: coordinator.isGallerySourceHidden(groupId: boundsCollector.groupId, index: 0)
+                    )
                     .onTapGesture {
                         if isLiveActive {
                             playingLiveIndex = nil
                             playbackManager.deactivate(liveId)
                         }
-                        onTap(0)
+                        openImage(at: 0)
                     }
                     .overlay(alignment: .bottomTrailing) {
                         badge(for: first, index: 0, isLivePlaying: isLiveActive)
+                            .opacity(coordinator.isGallerySourceHidden(groupId: boundsCollector.groupId, index: 0) ? 0 : 1)
                     }
             } else {
                 LazyVGrid(columns: columns, spacing: 6) {
@@ -489,15 +517,21 @@ struct ImageGridView: View {
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .trackGallerySource(
+                                collector: boundsCollector,
+                                index: index,
+                                isHidden: coordinator.isGallerySourceHidden(groupId: boundsCollector.groupId, index: index)
+                            )
                             .onTapGesture {
                                 if isLiveActive {
                                     playingLiveIndex = nil
                                     playbackManager.deactivate(liveId)
                                 }
-                                onTap(index)
+                                openImage(at: index)
                             }
                             .overlay(alignment: .bottomTrailing) {
                                 badge(for: image, index: index, isLivePlaying: isLiveActive)
+                                    .opacity(coordinator.isGallerySourceHidden(groupId: boundsCollector.groupId, index: index) ? 0 : 1)
                             }
                     }
                 }

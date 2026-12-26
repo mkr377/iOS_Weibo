@@ -127,6 +127,14 @@ struct ContentView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(60)
             }
+
+            // Fullscreen transparent root-level image gallery overlay (source-rect zoom + live-background drag dismiss)
+            if let presentation = coordinator.galleryPresentation {
+                ImageGalleryView(presentation: presentation)
+                    .id(presentation.id)
+                    .ignoresSafeArea()
+                    .zIndex(100)
+            }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .fullScreenCover(isPresented: $coordinator.showLoginSheet) {

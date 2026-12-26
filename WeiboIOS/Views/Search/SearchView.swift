@@ -29,7 +29,6 @@ struct SearchView: View {
     @State private var isLoadingMore = false
 
     @State private var navPath: [AppRoute] = []
-    @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
     @FocusState private var isFieldFocused: Bool
 
@@ -90,9 +89,6 @@ struct SearchView: View {
             .enableNativeSwipeBack()
             .navigationDestination(for: AppRoute.self) { route in
                 AppRouteDestinationView(route: route)
-            }
-            .fullScreenCover(item: $gallerySelection) { sel in
-                ImageGalleryView(images: sel.images, initialIndex: sel.index)
             }
             .fullScreenCover(item: $playingMedia) { media in
                 VideoPlayerSheetView(media: media)
@@ -407,7 +403,6 @@ struct SearchView: View {
                                         query = topic
                                         Task { await submitSearch() }
                                     },
-                                    onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                                     onPlayVideo: { playingMedia = $0 }
                                 )
                                 .onAppear {

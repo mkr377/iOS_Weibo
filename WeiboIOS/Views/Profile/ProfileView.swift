@@ -54,8 +54,10 @@ struct ProfileView: View {
     @State private var userSearchResults: [FeedItem] = []
     @State private var isSearchingUserPosts = false
 
-    @State private var gallerySelection: GallerySelection?
     @State private var playingMedia: FeedMedia?
+    @State private var coverBoundsCollector = GalleryBoundsCollector(cornerRadius: 0)
+    @State private var avatarBoundsCollector = GalleryBoundsCollector(cornerRadius: 40)
+    @State private var albumBoundsCollector = GalleryBoundsCollector(cornerRadius: 0)
 
     private var videoPosts: [FeedItem] {
         posts.filter { $0.media != nil }
@@ -125,9 +127,6 @@ struct ProfileView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .fullScreenCover(item: $gallerySelection) { sel in
-            ImageGalleryView(images: sel.images, initialIndex: sel.index)
-        }
         .fullScreenCover(item: $playingMedia) { media in
             VideoPlayerSheetView(media: media)
         }
@@ -178,10 +177,16 @@ struct ProfileView: View {
                             }
                             .clipped()
                             .contentShape(Rectangle())
+                            .trackGallerySource(
+                                collector: coverBoundsCollector,
+                                index: 0,
+                                isHidden: coordinator.isGallerySourceHidden(groupId: coverBoundsCollector.groupId, index: 0)
+                            )
                             .onTapGesture {
-                                gallerySelection = GallerySelection(
+                                coordinator.openGallery(
                                     images: [FeedImage(id: "cover", thumbnailUrl: cover, largeUrl: cover, livePhotoVideoUrl: nil, width: nil, height: nil, type: nil)],
-                                    index: 0
+                                    index: 0,
+                                    sourceCollector: coverBoundsCollector
                                 )
                             }
                     }
@@ -334,13 +339,19 @@ struct ProfileView: View {
                 borderColor: AppPalette.surface(colorScheme),
                 keepPreviousImageWhileLoading: true
             )
+            .trackGallerySource(
+                collector: avatarBoundsCollector,
+                index: 0,
+                isHidden: coordinator.isGallerySourceHidden(groupId: avatarBoundsCollector.groupId, index: 0)
+            )
             .padding(.leading, 16)
             .offset(y: coverHeight - avatarOverlap)
             .onTapGesture {
                 if let avatarUrl, !avatarUrl.isEmpty {
-                    gallerySelection = GallerySelection(
+                    coordinator.openGallery(
                         images: [FeedImage(id: "avatar", thumbnailUrl: avatarUrl, largeUrl: avatarUrl, livePhotoVideoUrl: nil, width: nil, height: nil, type: nil)],
-                        index: 0
+                        index: 0,
+                        sourceCollector: avatarBoundsCollector
                     )
                 }
             }
@@ -516,7 +527,6 @@ struct ProfileView: View {
                         onTapTopic: { coordinator.openTopicSearch($0) },
                         onTapMention: { name in coordinator.openTopicSearch(name) },
                         onExpandLongText: { target in Task { await expandLongText(target) } },
-                        onTapImage: { imgs, idx in gallerySelection = GallerySelection(images: imgs, index: idx) },
                         onPlayVideo: { playingMedia = $0 },
                         onLike: { target in Task { await togglePostLike(target) } },
                         onCopyText: { msg in coordinator.showToast(msg) }
@@ -570,8 +580,17 @@ struct ProfileView: View {
                             }
                             .clipped()
                             .contentShape(Rectangle())
+                            .trackGallerySource(
+                                collector: albumBoundsCollector,
+                                index: idx,
+                                isHidden: coordinator.isGallerySourceHidden(groupId: albumBoundsCollector.groupId, index: idx)
+                            )
                             .onTapGesture {
-                                gallerySelection = GallerySelection(images: photos, index: idx)
+                                coordinator.openGallery(
+                                    images: photos,
+                                    index: idx,
+                                    sourceCollector: albumBoundsCollector
+                                )
                             }
                     }
                 }
