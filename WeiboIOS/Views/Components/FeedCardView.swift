@@ -172,7 +172,7 @@ struct FeedCardView: View {
                     playbackId: "post-\(item.id)-\(media.id)",
                     statusIdForRefresh: item.statusId.isEmpty ? item.id : item.statusId,
                     isQuoted: false,
-                    onOpenFullscreen: { resolved in onPlayVideo?(resolved) }
+                    onOpenFullscreen: onPlayVideo
                 )
             }
 
@@ -209,7 +209,7 @@ struct FeedCardView: View {
                             playbackId: "rt-\(item.id)-\(rt.id)-\(media.id)",
                             statusIdForRefresh: rt.statusId.isEmpty ? rt.id : rt.statusId,
                             isQuoted: true,
-                            onOpenFullscreen: { resolved in onPlayVideo?(resolved) }
+                            onOpenFullscreen: onPlayVideo
                         )
                     }
 

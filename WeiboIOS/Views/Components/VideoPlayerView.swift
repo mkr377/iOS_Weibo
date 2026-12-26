@@ -381,6 +381,38 @@ private struct InlinePlayerSurfaceView: UIViewRepresentable {
     }
 }
 
+// MARK: - Fullscreen Video Presentation & Seamless Player Handoff
+
+struct VideoFullscreenReturnState {
+    let player: AVPlayer?
+    let isPlaying: Bool
+    let isMuted: Bool
+    let playbackRate: Float
+    let currentTime: Double
+    let duration: Double
+    let measuredVideoSize: CGSize?
+    let detectedContentAspect: CGFloat?
+}
+
+struct VideoPresentation: Identifiable {
+    let id = UUID()
+    let media: FeedMedia
+    let playbackId: String
+    let statusIdForRefresh: String?
+    let existingPlayer: AVPlayer?
+    let wasPlaying: Bool
+    let isMuted: Bool
+    let playbackRate: Float
+    let initialCurrentTime: Double
+    let initialDuration: Double
+    let initialMeasuredSize: CGSize?
+    let initialDetectedContentAspect: CGFloat?
+    let sourceCollector: GalleryBoundsCollector?
+    let initialSourceRect: CGRect?
+    let sourceCornerRadius: CGFloat
+    let onReturnToInline: ((VideoFullscreenReturnState) -> Void)?
+}
+
 // MARK: - Inline Feed Video Player Card (Plays Directly Inside Card)
 
 struct InlineVideoPlayerCard: View {
@@ -388,14 +420,17 @@ struct InlineVideoPlayerCard: View {
     let playbackId: String
     var statusIdForRefresh: String? = nil
     var isQuoted: Bool = false
-    let onOpenFullscreen: (FeedMedia) -> Void
+    var onOpenFullscreen: ((FeedMedia) -> Void)? = nil
 
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboAccountStore.self) private var accountStore
     @Environment(WeiboClientHolder.self) private var holder
     @Environment(ThemeSettings.self) private var theme
 
     private var manager: InlineVideoPlaybackManager { InlineVideoPlaybackManager.shared }
 
+    @State private var boundsCollector = GalleryBoundsCollector(cornerRadius: 10)
+    @State private var isHandedOffToFullscreen = false
     @State private var player: AVPlayer?
     @State private var isPlaying = false
     @State private var isBuffering = false
@@ -431,7 +466,7 @@ struct InlineVideoPlayerCard: View {
         playbackId: String,
         statusIdForRefresh: String? = nil,
         isQuoted: Bool = false,
-        onOpenFullscreen: @escaping (FeedMedia) -> Void
+        onOpenFullscreen: ((FeedMedia) -> Void)? = nil
     ) {
         self.media = media
         self.playbackId = playbackId
@@ -545,8 +580,7 @@ struct InlineVideoPlayerCard: View {
                                 .background(theme.accentColor, in: Capsule())
 
                                 Button("全屏尝试") {
-                                    stopPlayback()
-                                    onOpenFullscreen(activeMedia)
+                                    openFullscreenOverlay(allowReusePlayer: false)
                                 }
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(.white)
@@ -570,6 +604,11 @@ struct InlineVideoPlayerCard: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .trackGallerySource(
+            collector: boundsCollector,
+            index: 0,
+            isHidden: coordinator.isVideoSourceHidden(groupId: boundsCollector.groupId)
+        )
         .animation(Self.aspectAnimation, value: effectiveAspectRatio)
         .animation(Self.aspectAnimation, value: targetWidthFraction)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -580,12 +619,12 @@ struct InlineVideoPlayerCard: View {
             duration = Double(media.durationSeconds ?? 0)
         }
         .onChange(of: manager.activePlaybackId) { _, newValue in
-            if newValue != playbackId && player != nil {
+            if newValue != playbackId && !isHandedOffToFullscreen && player != nil {
                 cleanupPlayer()
             }
         }
         .onDisappear {
-            if isActive || player != nil {
+            if !isHandedOffToFullscreen && (isActive || player != nil) {
                 stopPlayback()
             }
         }
@@ -763,8 +802,7 @@ struct InlineVideoPlayerCard: View {
                         .fixedSize(horizontal: true, vertical: false)
 
                     Button {
-                        stopPlayback()
-                        onOpenFullscreen(activeMedia)
+                        openFullscreenOverlay(allowReusePlayer: true)
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -953,7 +991,15 @@ struct InlineVideoPlayerCard: View {
         updateBufferingState(true)
         isPlaying = true
         loadTrackDimensions(from: item.asset)
+        attachPlayerObservers(to: newPlayer, item: item, enableBlackBarProbe: true)
+        newPlayer.play()
+    }
 
+    private func attachPlayerObservers(
+        to activePlayer: AVPlayer,
+        item: AVPlayerItem,
+        enableBlackBarProbe: Bool
+    ) {
         presentationSizeObservation = item.observe(\.presentationSize, options: [.initial, .new]) { observedItem, _ in
             let size = observedItem.presentationSize
             guard size.width > 1, size.height > 1 else { return }
@@ -974,8 +1020,8 @@ struct InlineVideoPlayerCard: View {
                         updateMeasuredVideoSize(observedItem.presentationSize)
                     }
                     updateBufferingState(false)
-                    newPlayer.playImmediately(atRate: playbackRate)
-                    if let activeOutput = videoOutput, observedItem === newPlayer.currentItem {
+                    activePlayer.playImmediately(atRate: playbackRate)
+                    if enableBlackBarProbe, let activeOutput = videoOutput, observedItem === activePlayer.currentItem {
                         scheduleBlackBarDetection(for: observedItem, output: activeOutput)
                     }
                 case .failed:
@@ -986,7 +1032,7 @@ struct InlineVideoPlayerCard: View {
             }
         }
 
-        timeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.new]) { observedPlayer, _ in
+        timeControlObservation = activePlayer.observe(\.timeControlStatus, options: [.new]) { observedPlayer, _ in
             Task { @MainActor in
                 switch observedPlayer.timeControlStatus {
                 case .playing:
@@ -1002,7 +1048,7 @@ struct InlineVideoPlayerCard: View {
             }
         }
 
-        timeObserverToken = newPlayer.addPeriodicTimeObserver(
+        timeObserverToken = activePlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.4, preferredTimescale: 600),
             queue: .main
         ) { time in
@@ -1012,7 +1058,7 @@ struct InlineVideoPlayerCard: View {
                 if sec.isFinite && sec >= 0 {
                     currentTime = sec
                 }
-                if duration <= 0, let dur = newPlayer.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+                if duration <= 0, let dur = activePlayer.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
                     duration = dur
                 }
             }
@@ -1024,13 +1070,100 @@ struct InlineVideoPlayerCard: View {
             queue: .main
         ) { _ in
             Task { @MainActor in
-                newPlayer.seek(to: .zero)
+                activePlayer.seek(to: .zero)
                 currentTime = 0
                 stopPlayback()
             }
         }
+    }
 
-        newPlayer.play()
+    private func openFullscreenOverlay(allowReusePlayer: Bool) {
+        if let onOpenFullscreen {
+            stopPlayback()
+            onOpenFullscreen(activeMedia)
+            return
+        }
+
+        let sourceRect = boundsCollector.currentGlobalFrame(for: 0)
+        var handedPlayer: AVPlayer? = nil
+        var handedWasPlaying = false
+
+        if allowReusePlayer, let existing = player {
+            let liveTime = existing.currentTime().seconds
+            if liveTime.isFinite && liveTime >= 0 {
+                currentTime = liveTime
+            }
+            handedWasPlaying = isPlaying || existing.timeControlStatus == .playing
+            detachObservationsOnly()
+            handedPlayer = existing
+            player = nil
+            isHandedOffToFullscreen = true
+            showControls = false
+            manager.activate(playbackId)
+        } else {
+            stopPlayback()
+            isHandedOffToFullscreen = true
+            manager.activate(playbackId)
+        }
+
+        let presentation = VideoPresentation(
+            media: activeMedia,
+            playbackId: playbackId,
+            statusIdForRefresh: statusIdForRefresh,
+            existingPlayer: handedPlayer,
+            wasPlaying: handedWasPlaying,
+            isMuted: isMuted,
+            playbackRate: playbackRate,
+            initialCurrentTime: currentTime,
+            initialDuration: duration,
+            initialMeasuredSize: measuredVideoSize,
+            initialDetectedContentAspect: detectedContentAspect,
+            sourceCollector: boundsCollector,
+            initialSourceRect: sourceRect,
+            sourceCornerRadius: 10,
+            onReturnToInline: { state in
+                reclaimPlayerFromFullscreen(state)
+            }
+        )
+        coordinator.openVideo(presentation)
+    }
+
+    private func reclaimPlayerFromFullscreen(_ state: VideoFullscreenReturnState) {
+        isHandedOffToFullscreen = false
+        if let size = state.measuredVideoSize, size.width > 1, size.height > 1 {
+            measuredVideoSize = size
+            manager.recordDimensions(size, for: activeMedia)
+        }
+        if let cropped = state.detectedContentAspect {
+            detectedContentAspect = cropped
+            manager.recordContentAspectRatio(cropped, for: activeMedia)
+        }
+        isMuted = state.isMuted
+        playbackRate = state.playbackRate
+        currentTime = state.currentTime
+        if state.duration > 0 {
+            duration = state.duration
+        }
+
+        if let returnedPlayer = state.player, let item = returnedPlayer.currentItem {
+            manager.activate(playbackId)
+            detachObservationsOnly()
+            returnedPlayer.isMuted = state.isMuted
+            player = returnedPlayer
+            errorMessage = nil
+            isBuffering = false
+            showBufferingIndicator = false
+            isVideoFrameReady = true
+            showControls = false
+            isPlaying = state.isPlaying
+            attachPlayerObservers(to: returnedPlayer, item: item, enableBlackBarProbe: false)
+            if state.isPlaying {
+                returnedPlayer.playImmediately(atRate: state.playbackRate)
+            }
+        } else {
+            cleanupPlayer()
+            manager.deactivate(playbackId)
+        }
     }
 
     private func advanceToNextCandidate() {
@@ -1096,7 +1229,7 @@ struct InlineVideoPlayerCard: View {
         manager.deactivate(playbackId)
     }
 
-    private func cleanupPlayer() {
+    private func detachObservationsOnly() {
         hideControlsTask?.cancel()
         hideControlsTask = nil
         bufferingDelayTask?.cancel()
@@ -1121,6 +1254,10 @@ struct InlineVideoPlayerCard: View {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
         }
+    }
+
+    private func cleanupPlayer() {
+        detachObservationsOnly()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -1160,94 +1297,631 @@ struct InlineVideoPlayerCard: View {
     }
 }
 
-// MARK: - Fullscreen Video Sheet Player
+// MARK: - Native UIKit Gesture Overlay for Fullscreen Video (Tap / Double-Tap / 2x Long-Press / Vertical Dismiss)
 
-struct VideoPlayerSheetView: View {
-    let media: FeedMedia
-    @Environment(\.dismiss) private var dismiss
+private struct FullscreenVideoTouchOverlay: UIViewRepresentable {
+    var canVerticalDismiss: () -> Bool
+    let onSingleTap: () -> Void
+    let onDoubleTap: () -> Void
+    let onLongPressBoostChanged: (Bool) -> Void
+    let onVerticalDragChanged: (CGSize) -> Void
+    let onVerticalDragEnded: (CGSize, CGPoint) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            canVerticalDismiss: canVerticalDismiss,
+            onSingleTap: onSingleTap,
+            onDoubleTap: onDoubleTap,
+            onLongPressBoostChanged: onLongPressBoostChanged,
+            onVerticalDragChanged: onVerticalDragChanged,
+            onVerticalDragEnded: onVerticalDragEnded
+        )
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+
+        let verticalPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleVerticalPan(_:))
+        )
+        verticalPan.maximumNumberOfTouches = 1
+        verticalPan.cancelsTouchesInView = false
+        verticalPan.delegate = context.coordinator
+
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 14
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = context.coordinator
+
+        let doubleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleDoubleTap(_:))
+        )
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        doubleTap.delegate = context.coordinator
+
+        let singleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleSingleTap(_:))
+        )
+        singleTap.numberOfTapsRequired = 1
+        singleTap.cancelsTouchesInView = false
+        singleTap.require(toFail: doubleTap)
+        singleTap.require(toFail: longPress)
+        singleTap.delegate = context.coordinator
+
+        view.addGestureRecognizer(verticalPan)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(singleTap)
+        context.coordinator.verticalPanRecognizer = verticalPan
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.canVerticalDismiss = canVerticalDismiss
+        context.coordinator.onSingleTap = onSingleTap
+        context.coordinator.onDoubleTap = onDoubleTap
+        context.coordinator.onLongPressBoostChanged = onLongPressBoostChanged
+        context.coordinator.onVerticalDragChanged = onVerticalDragChanged
+        context.coordinator.onVerticalDragEnded = onVerticalDragEnded
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var canVerticalDismiss: () -> Bool
+        var onSingleTap: () -> Void
+        var onDoubleTap: () -> Void
+        var onLongPressBoostChanged: (Bool) -> Void
+        var onVerticalDragChanged: (CGSize) -> Void
+        var onVerticalDragEnded: (CGSize, CGPoint) -> Void
+        weak var verticalPanRecognizer: UIPanGestureRecognizer?
+
+        init(
+            canVerticalDismiss: @escaping () -> Bool,
+            onSingleTap: @escaping () -> Void,
+            onDoubleTap: @escaping () -> Void,
+            onLongPressBoostChanged: @escaping (Bool) -> Void,
+            onVerticalDragChanged: @escaping (CGSize) -> Void,
+            onVerticalDragEnded: @escaping (CGSize, CGPoint) -> Void
+        ) {
+            self.canVerticalDismiss = canVerticalDismiss
+            self.onSingleTap = onSingleTap
+            self.onDoubleTap = onDoubleTap
+            self.onLongPressBoostChanged = onLongPressBoostChanged
+            self.onVerticalDragChanged = onVerticalDragChanged
+            self.onVerticalDragEnded = onVerticalDragEnded
+        }
+
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            onSingleTap()
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            onDoubleTap()
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                onLongPressBoostChanged(true)
+            case .ended, .cancelled, .failed:
+                onLongPressBoostChanged(false)
+            default:
+                break
+            }
+        }
+
+        @objc func handleVerticalPan(_ gesture: UIPanGestureRecognizer) {
+            let translation = gesture.translation(in: gesture.view)
+            let velocity = gesture.velocity(in: gesture.view)
+            let size = CGSize(width: translation.x, height: translation.y)
+            switch gesture.state {
+            case .began, .changed:
+                onVerticalDragChanged(size)
+            case .ended, .cancelled, .failed:
+                onVerticalDragEnded(size, velocity)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === verticalPanRecognizer {
+                guard canVerticalDismiss(),
+                      let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                    return false
+                }
+                let velocity = pan.velocity(in: pan.view)
+                let translation = pan.translation(in: pan.view)
+                let dy = abs(velocity.y) > 5 ? abs(velocity.y) : abs(translation.y)
+                let dx = abs(velocity.x) > 5 ? abs(velocity.x) : abs(translation.x)
+                return dy > dx * 1.15 && (abs(velocity.y) > 10 || abs(translation.y) > 4)
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            if gestureRecognizer === verticalPanRecognizer || otherGestureRecognizer === verticalPanRecognizer {
+                return false
+            }
+            return true
+        }
+    }
+}
+
+// MARK: - Synchronized Source-Card <-> Fullscreen Video Morph Container
+
+private struct AnimatableVideoMorphFrame<Content: View>: View, Animatable {
+    let startRect: CGRect       // card rect in overlay coords (progress = 0)
+    let endRect: CGRect         // fullscreen or drag-release rect in overlay coords (progress = 1)
+    let startCornerRadius: CGFloat
+    let endCornerRadius: CGFloat
+    let maxBackdropAlpha: CGFloat
+    let fadeOutOnZero: Bool
+    var progress: CGFloat       // 0 = card, 1 = expanded
+    let content: Content
+
+    init(
+        startRect: CGRect,
+        endRect: CGRect,
+        startCornerRadius: CGFloat,
+        endCornerRadius: CGFloat,
+        maxBackdropAlpha: CGFloat,
+        fadeOutOnZero: Bool,
+        progress: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.startRect = startRect
+        self.endRect = endRect
+        self.startCornerRadius = startCornerRadius
+        self.endCornerRadius = endCornerRadius
+        self.maxBackdropAlpha = maxBackdropAlpha
+        self.fadeOutOnZero = fadeOutOnZero
+        self.progress = progress
+        self.content = content()
+    }
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let t = progress
+        let clamped = min(max(t, 0), 1)
+        let width = max(1, startRect.width + (endRect.width - startRect.width) * t)
+        let height = max(1, startRect.height + (endRect.height - startRect.height) * t)
+        let centerX = startRect.midX + (endRect.midX - startRect.midX) * t
+        let centerY = startRect.midY + (endRect.midY - startRect.midY) * t
+        let rawRadius = startCornerRadius + (endCornerRadius - startCornerRadius) * clamped
+        let cornerRadius = min(max(rawRadius, 0), min(width, height) / 2.0)
+        let contentOpacity: CGFloat = fadeOutOnZero ? clamped : 1.0
+
+        ZStack(alignment: .topLeading) {
+            Color.black
+                .opacity(maxBackdropAlpha * clamped)
+
+            content
+                .frame(width: width, height: height)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .opacity(contentOpacity)
+                .position(x: centerX, y: centerY)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private enum VideoTransitionPhase: Equatable {
+    case opening
+    case interactive
+    case closing
+}
+
+// MARK: - Root Transparent Fullscreen Video Overlay (Source-Rect Zoom + Live-Background Drag Dismiss)
+
+struct FullscreenVideoOverlayView: View {
+    let presentation: VideoPresentation
+
+    @Environment(AppCoordinator.self) private var coordinator
     @Environment(WeiboAccountStore.self) private var accountStore
+    @Environment(WeiboClientHolder.self) private var holder
     @Environment(ThemeSettings.self) private var theme
 
+    private var manager: InlineVideoPlaybackManager { InlineVideoPlaybackManager.shared }
+
+    @State private var activeMedia: FeedMedia
     @State private var player: AVPlayer?
-    @State private var playbackRate: Float = 1.0
+    @State private var isPlaying: Bool
+    @State private var isMuted: Bool
+    @State private var playbackRate: Float
     @State private var isBoosting = false
-    @State private var isLoading = true
+    @State private var isBuffering = false
+    @State private var showBufferingIndicator = false
+    @State private var isVideoFrameReady: Bool
+    @State private var showControls = false
     @State private var errorMessage: String?
+    @State private var currentTime: Double
+    @State private var duration: Double
+    @State private var isScrubbing = false
     @State private var candidateUrls: [String] = []
     @State private var candidateIndex: Int = 0
+    @State private var hasRefreshedFromServer = false
+    @State private var measuredVideoSize: CGSize?
+    @State private var detectedContentAspect: CGFloat?
+
+    // Morph & drag dismiss state
+    @State private var phase: VideoTransitionPhase = .opening
+    @State private var morphProgress: CGFloat = 0.0
+    @State private var dragOffset: CGSize = .zero
+    @State private var morphStartGlobalRect: CGRect?
+    @State private var morphEndLocalRect: CGRect?
+    @State private var morphEndCornerRadius: CGFloat = 0
+    @State private var morphMaxBackdropAlpha: CGFloat = 1.0
+    @State private var morphFadeOutOnZero = false
+    @State private var safeAreaInsets: UIEdgeInsets = .zero
+    @State private var hasReturnedPlayer = false
+
+    // Observers & async tasks
     @State private var statusObservation: NSKeyValueObservation?
+    @State private var timeControlObservation: NSKeyValueObservation?
+    @State private var presentationSizeObservation: NSKeyValueObservation?
+    @State private var timeObserverToken: Any?
+    @State private var endObserver: NSObjectProtocol?
+    @State private var transitionTask: Task<Void, Never>?
+    @State private var hideControlsTask: Task<Void, Never>?
+    @State private var bufferingDelayTask: Task<Void, Never>?
 
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
 
+    init(presentation: VideoPresentation) {
+        self.presentation = presentation
+        _activeMedia = State(initialValue: presentation.media)
+        _player = State(initialValue: presentation.existingPlayer)
+        _isPlaying = State(initialValue: presentation.existingPlayer != nil ? presentation.wasPlaying : true)
+        _isMuted = State(initialValue: presentation.isMuted)
+        _playbackRate = State(initialValue: presentation.playbackRate)
+        _isVideoFrameReady = State(initialValue: presentation.existingPlayer != nil)
+        _currentTime = State(initialValue: presentation.initialCurrentTime)
+        _duration = State(initialValue: max(presentation.initialDuration, Double(presentation.media.durationSeconds ?? 0)))
+        _measuredVideoSize = State(initialValue: presentation.initialMeasuredSize ?? InlineVideoPlaybackManager.shared.cachedDimensions(for: presentation.media))
+        _detectedContentAspect = State(initialValue: presentation.initialDetectedContentAspect ?? InlineVideoPlaybackManager.shared.cachedContentAspectRatio(for: presentation.media))
+        _morphStartGlobalRect = State(initialValue: presentation.initialSourceRect)
+    }
+
+    private var rawVideoAspectRatio: CGFloat {
+        if let size = measuredVideoSize, size.width > 1, size.height > 1 {
+            return size.width / size.height
+        }
+        return activeMedia.coverAspectRatio
+    }
+
+    private var effectiveAspectRatio: CGFloat {
+        let raw = detectedContentAspect ?? rawVideoAspectRatio
+        return min(max(raw, 0.42), 2.35)
+    }
+
+    private var activeVideoGravity: AVLayerVideoGravity {
+        if detectedContentAspect != nil {
+            return .resizeAspectFill
+        }
+        return abs(effectiveAspectRatio - rawVideoAspectRatio) < 0.08 ? .resizeAspectFill : .resizeAspect
+    }
+
+    private func dragDismissProgress(dragHeight: CGFloat, containerHeight: CGFloat) -> CGFloat {
+        let denom = max(containerHeight * 0.45, 220)
+        return min(max(abs(dragHeight) / denom, 0), 1)
+    }
+
+    private func dragDismissScale(dragHeight: CGFloat, containerHeight: CGFloat) -> CGFloat {
+        let p = dragDismissProgress(dragHeight: dragHeight, containerHeight: containerHeight)
+        let eased = 1.0 - pow(1.0 - p, 2.0)
+        return 1.0 - 0.28 * eased
+    }
+
+    private func interactiveBackdropAlpha(dragHeight: CGFloat, containerHeight: CGFloat) -> CGFloat {
+        let p = dragDismissProgress(dragHeight: dragHeight, containerHeight: containerHeight)
+        return max(0.0, 1.0 - p * 1.15)
+    }
+
+    private func interactiveDragCornerRadius(dragHeight: CGFloat, containerHeight: CGFloat) -> CGFloat {
+        let p = dragDismissProgress(dragHeight: dragHeight, containerHeight: containerHeight)
+        return min(12.0, 12.0 * p * 1.5)
+    }
+
+    private func displayedRect(
+        containerSize: CGSize,
+        dragTranslation: CGSize
+    ) -> CGRect {
+        let fitRect = computeGalleryFitRect(containerSize: containerSize, imageAspect: effectiveAspectRatio)
+        let dragScale = dragDismissScale(dragHeight: dragTranslation.height, containerHeight: containerSize.height)
+        let w = fitRect.width * dragScale
+        let h = fitRect.height * dragScale
+        return CGRect(
+            x: containerSize.width / 2 + dragTranslation.width * 0.85 - w / 2,
+            y: containerSize.height / 2 + dragTranslation.height - h / 2,
+            width: w,
+            height: h
+        )
+    }
+
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let containerSize = geo.size
+            let overlayOrigin = geo.frame(in: .global).origin
+            let fitRect = computeGalleryFitRect(containerSize: containerSize, imageAspect: effectiveAspectRatio)
+            let interactiveRect = displayedRect(containerSize: containerSize, dragTranslation: dragOffset)
+            let interactiveAlpha = interactiveBackdropAlpha(dragHeight: dragOffset.height, containerHeight: containerSize.height)
+            let dragCorner = interactiveDragCornerRadius(dragHeight: dragOffset.height, containerHeight: containerSize.height)
 
-            if let player {
-                VideoPlayer(player: player)
-                    .ignoresSafeArea()
-                    .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
-                        if pressing {
-                            isBoosting = true
-                            player.rate = 2.0
-                        } else if isBoosting {
-                            isBoosting = false
-                            player.rate = playbackRate
+            let endRect: CGRect = {
+                switch phase {
+                case .opening:
+                    return fitRect
+                case .interactive:
+                    return interactiveRect
+                case .closing:
+                    return morphEndLocalRect ?? interactiveRect
+                }
+            }()
+
+            let startRect: CGRect = {
+                if let globalRect = morphStartGlobalRect {
+                    return CGRect(
+                        x: globalRect.origin.x - overlayOrigin.x,
+                        y: globalRect.origin.y - overlayOrigin.y,
+                        width: globalRect.width,
+                        height: globalRect.height
+                    )
+                }
+                let w = endRect.width * 0.78
+                let h = endRect.height * 0.78
+                let driftY: CGFloat = dragOffset.height == 0 ? 0 : (dragOffset.height > 0 ? 44 : -44)
+                return CGRect(
+                    x: endRect.midX - w / 2,
+                    y: endRect.midY + driftY - h / 2,
+                    width: w,
+                    height: h
+                )
+            }()
+
+            let effectiveProgress: CGFloat = (phase == .interactive) ? 1.0 : morphProgress
+            let effectiveMaxBackdropAlpha: CGFloat = (phase == .interactive) ? interactiveAlpha : morphMaxBackdropAlpha
+            let effectiveEndCornerRadius: CGFloat = (phase == .interactive) ? dragCorner : morphEndCornerRadius
+            let isDraggingDown = phase == .interactive && dragOffset != .zero
+
+            ZStack {
+                // Single persistent video morph container — AVPlayerLayer stays alive across open, play, drag, and close!
+                AnimatableVideoMorphFrame(
+                    startRect: startRect,
+                    endRect: endRect,
+                    startCornerRadius: morphStartGlobalRect != nil ? presentation.sourceCornerRadius : 12,
+                    endCornerRadius: effectiveEndCornerRadius,
+                    maxBackdropAlpha: effectiveMaxBackdropAlpha,
+                    fadeOutOnZero: morphFadeOutOnZero || morphStartGlobalRect == nil,
+                    progress: effectiveProgress
+                ) {
+                    ZStack {
+                        Color.black
+
+                        if let player {
+                            InlinePlayerSurfaceView(
+                                player: player,
+                                videoGravity: activeVideoGravity,
+                                onReadyForDisplay: {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        isVideoFrameReady = true
+                                    }
+                                }
+                            )
                         }
-                    }, perform: {})
-            }
 
-            if isLoading && errorMessage == nil {
-                VStack(spacing: 12) {
-                    ProgressView().tint(.white)
-                    Text("正在加载视频…")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            }
+                        if !isVideoFrameReady, let cover = activeMedia.coverUrl {
+                            Color.clear
+                                .overlay {
+                                    WeiboRemoteImage(urlString: cover, contentMode: .fill)
+                                }
+                                .clipped()
+                                .allowsHitTesting(false)
+                        }
 
-            if let errorMessage {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.white.opacity(0.9))
-                    Text(errorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.88))
-                    Button("重新加载") {
-                        startPlayback()
+                        if showBufferingIndicator && errorMessage == nil && phase == .interactive {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.1)
+                                .padding(14)
+                                .background(.black.opacity(0.45), in: Circle())
+                                .allowsHitTesting(false)
+                                .transition(.opacity)
+                        }
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 9)
-                    .background(theme.accentColor, in: Capsule())
+                }
+                .contentShape(Rectangle())
+
+                // Fullscreen UIKit gesture layer (single tap, double tap, 2x long-press, vertical dismiss)
+                if phase == .interactive && errorMessage == nil {
+                    FullscreenVideoTouchOverlay(
+                        canVerticalDismiss: {
+                            phase == .interactive && !isScrubbing && !isBoosting
+                        },
+                        onSingleTap: {
+                            toggleControlsVisibility()
+                        },
+                        onDoubleTap: {
+                            togglePlayPause()
+                        },
+                        onLongPressBoostChanged: { active in
+                            handleLongPressBoost(active)
+                        },
+                        onVerticalDragChanged: { translation in
+                            guard phase == .interactive, !isScrubbing, !isBoosting else { return }
+                            if showControls {
+                                showControls = false
+                                hideControlsTask?.cancel()
+                            }
+                            dragOffset = translation
+                        },
+                        onVerticalDragEnded: { translation, velocity in
+                            guard phase == .interactive else {
+                                dragOffset = .zero
+                                return
+                            }
+                            let threshold = max(96.0, containerSize.height * 0.12)
+                            if abs(translation.height) > threshold || abs(velocity.y) > 780.0 {
+                                beginDismiss(
+                                    containerSize: containerSize,
+                                    dragTranslation: translation
+                                )
+                            } else {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                                    dragOffset = .zero
+                                }
+                            }
+                        }
+                    )
+                }
+
+                // 2.0x boost indicator pill
+                if isBoosting && phase == .interactive {
+                    VStack {
+                        Text("2.0x 快进播放中")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .padding(.top, max(safeAreaInsets.top, 16) + 12)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
+                // Error recovery view
+                if let errorMessage, phase == .interactive {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.white.opacity(0.9))
+                        Text(errorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.88))
+                        HStack(spacing: 12) {
+                            Button("重新加载") {
+                                startFreshPlayback()
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 9)
+                            .background(theme.accentColor, in: Capsule())
+
+                            Button("关闭") {
+                                beginDismiss(containerSize: containerSize, dragTranslation: .zero)
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(.white.opacity(0.22), in: Capsule())
+                        }
+                    }
+                    .padding(24)
+                }
+
+                // Interactive fullscreen playback controls (toggled by single tap, hidden during drag/morph)
+                if showControls && phase == .interactive && !isDraggingDown && !isBoosting && errorMessage == nil {
+                    fullscreenControlsOverlay(containerSize: containerSize)
+                        .transition(.opacity)
                 }
             }
+            .frame(width: containerSize.width, height: containerSize.height)
+            .onChange(of: containerSize) { _, _ in
+                safeAreaInsets = currentWindowSafeAreaInsets()
+            }
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            safeAreaInsets = currentWindowSafeAreaInsets()
+            setupInitialPlaybackAndOpen()
+        }
+        .onDisappear {
+            transitionTask?.cancel()
+            transitionTask = nil
+            if !hasReturnedPlayer {
+                cleanupPlayer(releasePlayer: true)
+                if coordinator.videoPresentation?.id != presentation.id {
+                    coordinator.setHiddenVideoSource(groupId: nil)
+                }
+            }
+        }
+    }
 
+    // MARK: - Fullscreen Controls Overlay
+
+    private func fullscreenControlsOverlay(containerSize: CGSize) -> some View {
+        ZStack {
+            // Subtle top & bottom gradient scrims for legible controls
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [.black.opacity(0.55), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(safeAreaInsets.top, 20) + 84)
+
+                Spacer()
+
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.65)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: max(safeAreaInsets.bottom, 20) + 96)
+            }
+            .allowsHitTesting(false)
+
+            // Center Play/Pause button
+            Button {
+                togglePlayPause()
+            } label: {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 58, height: 58)
+                    .background(.black.opacity(0.52), in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(.white.opacity(0.22), lineWidth: 0.8)
+                    )
+            }
+            .buttonStyle(.plain)
+
+            // Top bar + Bottom scrubber bar
             VStack {
-                HStack {
+                HStack(spacing: 10) {
                     Button {
-                        cleanup()
-                        dismiss()
+                        beginDismiss(containerSize: containerSize, dragTranslation: .zero)
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 36, height: 36)
-                            .background(.ultraThinMaterial, in: Circle())
+                            .background(.black.opacity(0.48), in: Circle())
                     }
-
-                    Spacer()
-
-                    if isBoosting {
-                        Text("2.0x 快进播放中")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.7), in: Capsule())
-                    }
+                    .buttonStyle(.plain)
 
                     Spacer()
 
@@ -1255,7 +1929,10 @@ struct VideoPlayerSheetView: View {
                         ForEach(rates, id: \.self) { rate in
                             Button {
                                 playbackRate = rate
-                                player?.rate = rate
+                                if isPlaying {
+                                    player?.rate = rate
+                                }
+                                scheduleControlsHide()
                             } label: {
                                 HStack {
                                     Text(formatRate(rate))
@@ -1267,42 +1944,306 @@ struct VideoPlayerSheetView: View {
                         }
                     } label: {
                         Text(formatRate(playbackRate))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .background(.black.opacity(0.48), in: Capsule())
                     }
+
+                    Button {
+                        isMuted.toggle()
+                        player?.isMuted = isMuted
+                        scheduleControlsHide()
+                    } label: {
+                        Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.black.opacity(0.48), in: Circle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.horizontal, max(safeAreaInsets.left, safeAreaInsets.right) + 16)
+                .padding(.top, max(safeAreaInsets.top, 14) + 10)
 
                 Spacer()
+
+                HStack(spacing: 10) {
+                    Text(formatClock(currentTime))
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Slider(
+                        value: Binding(
+                            get: { duration > 0 ? min(currentTime, duration) : 0 },
+                            set: { newVal in
+                                currentTime = newVal
+                            }
+                        ),
+                        in: 0...max(duration, 1),
+                        onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if !editing {
+                                let target = CMTime(seconds: currentTime, preferredTimescale: 600)
+                                player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                                scheduleControlsHide()
+                            } else {
+                                hideControlsTask?.cancel()
+                            }
+                        }
+                    )
+                    .tint(.white)
+
+                    Text(formatClock(duration))
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        beginDismiss(containerSize: containerSize, dragTranslation: .zero)
+                    } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(.black.opacity(0.48), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, max(safeAreaInsets.left, safeAreaInsets.right) + 16)
+                .padding(.bottom, max(safeAreaInsets.bottom, 16) + 14)
             }
-        }
-        .onAppear {
-            InlineVideoPlaybackManager.shared.stopAll()
-            startPlayback()
-        }
-        .onDisappear {
-            cleanup()
         }
     }
 
-    private func startPlayback() {
+    // MARK: - Open & Close Shared-Element Transitions
+
+    @MainActor
+    private func setupInitialPlaybackAndOpen() {
+        InlineVideoPlaybackManager.configureAudioSession()
+
+        if let existing = player, let item = existing.currentItem {
+            existing.isMuted = isMuted
+            attachObservers(to: existing, item: item)
+            if presentation.wasPlaying {
+                existing.playImmediately(atRate: playbackRate)
+                isPlaying = true
+            } else {
+                isPlaying = false
+            }
+        } else {
+            startFreshPlayback()
+        }
+
+        if let groupId = presentation.sourceCollector?.groupId,
+           morphStartGlobalRect != nil {
+            coordinator.setHiddenVideoSource(groupId: groupId)
+        }
+
+        let hasSourceMorph = morphStartGlobalRect != nil
+        morphMaxBackdropAlpha = 1.0
+        morphEndCornerRadius = 0
+        morphFadeOutOnZero = !hasSourceMorph
+        morphEndLocalRect = nil
+        morphProgress = 0.0
+        phase = .opening
+
+        transitionTask?.cancel()
+        transitionTask = Task { @MainActor in
+            // Commit one display frame at progress == 0 on sourceRect before launching the zoom spring.
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled, phase == .opening else { return }
+
+            if hasSourceMorph {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    morphProgress = 1.0
+                }
+                try? await Task.sleep(for: .milliseconds(275))
+            } else {
+                withAnimation(.easeOut(duration: 0.20)) {
+                    morphProgress = 1.0
+                }
+                try? await Task.sleep(for: .milliseconds(210))
+            }
+
+            guard !Task.isCancelled, phase == .opening else { return }
+            phase = .interactive
+            if let groupId = presentation.sourceCollector?.groupId {
+                coordinator.setHiddenVideoSource(groupId: groupId)
+            }
+        }
+    }
+
+    @MainActor
+    private func beginDismiss(
+        containerSize: CGSize,
+        dragTranslation: CGSize
+    ) {
+        guard phase != .closing else { return }
+        transitionTask?.cancel()
+        hideControlsTask?.cancel()
+        showControls = false
+        if isBoosting {
+            isBoosting = false
+            if isPlaying {
+                player?.rate = playbackRate
+            }
+        }
+
+        let releaseRect = displayedRect(containerSize: containerSize, dragTranslation: dragTranslation)
+        let startBackdropAlpha = interactiveBackdropAlpha(dragHeight: dragTranslation.height, containerHeight: containerSize.height)
+        let startDragCorner = interactiveDragCornerRadius(dragHeight: dragTranslation.height, containerHeight: containerSize.height)
+
+        let liveTargetGlobalRect: CGRect? = presentation.sourceCollector?.currentGlobalFrame(for: 0)
+            ?? presentation.initialSourceRect
+
+        morphEndLocalRect = releaseRect
+        morphStartGlobalRect = liveTargetGlobalRect
+        morphEndCornerRadius = startDragCorner
+        morphMaxBackdropAlpha = startBackdropAlpha
+        morphFadeOutOnZero = (liveTargetGlobalRect == nil)
+        morphProgress = 1.0
+
+        if let groupId = presentation.sourceCollector?.groupId, liveTargetGlobalRect != nil {
+            coordinator.setHiddenVideoSource(groupId: groupId)
+        } else {
+            coordinator.setHiddenVideoSource(groupId: nil)
+        }
+
+        phase = .closing
+
+        transitionTask = Task { @MainActor in
+            // Commit one seamless handoff frame at progress == 1 before shrinking back to source card.
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled else { return }
+
+            if liveTargetGlobalRect != nil {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.90)) {
+                    morphProgress = 0.0
+                }
+                try? await Task.sleep(for: .milliseconds(255))
+            } else {
+                withAnimation(.easeOut(duration: 0.20)) {
+                    morphProgress = 0.0
+                }
+                try? await Task.sleep(for: .milliseconds(210))
+            }
+
+            guard !Task.isCancelled else { return }
+
+            if let onReturnToInline = presentation.onReturnToInline, liveTargetGlobalRect != nil {
+                let liveTime = player?.currentTime().seconds
+                let resolvedTime = (liveTime?.isFinite == true && (liveTime ?? -1) >= 0) ? (liveTime ?? currentTime) : currentTime
+                let handedPlayer = player
+                let currentlyPlaying = isPlaying || handedPlayer?.timeControlStatus == .playing
+
+                detachObserversOnly()
+                hasReturnedPlayer = true
+                onReturnToInline(
+                    VideoFullscreenReturnState(
+                        player: handedPlayer,
+                        isPlaying: currentlyPlaying,
+                        isMuted: isMuted,
+                        playbackRate: playbackRate,
+                        currentTime: resolvedTime,
+                        duration: duration,
+                        measuredVideoSize: measuredVideoSize,
+                        detectedContentAspect: detectedContentAspect
+                    )
+                )
+                coordinator.setHiddenVideoSource(groupId: nil)
+                // Let the underlying inline card attach and draw the live video layer before removing overlay.
+                try? await Task.sleep(for: .milliseconds(48))
+                guard !Task.isCancelled else { return }
+                player = nil
+                coordinator.finishVideoDismiss(id: presentation.id)
+            } else {
+                cleanupPlayer(releasePlayer: true)
+                manager.deactivate(presentation.playbackId)
+                coordinator.setHiddenVideoSource(groupId: nil)
+                coordinator.finishVideoDismiss(id: presentation.id)
+            }
+        }
+    }
+
+    // MARK: - Playback Control & Observers
+
+    private func toggleControlsVisibility() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            showControls.toggle()
+        }
+        if showControls && isPlaying {
+            scheduleControlsHide()
+        } else {
+            hideControlsTask?.cancel()
+            hideControlsTask = nil
+        }
+    }
+
+    private func togglePlayPause() {
+        guard let player else {
+            startFreshPlayback()
+            return
+        }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+            hideControlsTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.16)) {
+                showControls = true
+            }
+        } else {
+            InlineVideoPlaybackManager.configureAudioSession()
+            if duration > 0 && currentTime >= max(duration - 0.15, 0) {
+                player.seek(to: .zero)
+                currentTime = 0
+            }
+            player.playImmediately(atRate: playbackRate)
+            isPlaying = true
+            scheduleControlsHide()
+        }
+    }
+
+    private func handleLongPressBoost(_ active: Bool) {
+        guard let player, phase == .interactive, errorMessage == nil else { return }
+        if active {
+            guard !isBoosting else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                isBoosting = true
+                showControls = false
+            }
+            hideControlsTask?.cancel()
+            if !isPlaying {
+                InlineVideoPlaybackManager.configureAudioSession()
+                isPlaying = true
+            }
+            player.playImmediately(atRate: 2.0)
+        } else if isBoosting {
+            withAnimation(.easeOut(duration: 0.14)) {
+                isBoosting = false
+            }
+            if isPlaying {
+                player.rate = playbackRate
+            }
+        }
+    }
+
+    private func startFreshPlayback() {
         InlineVideoPlaybackManager.configureAudioSession()
         errorMessage = nil
-        isLoading = true
-        candidateUrls = InlineVideoPlaybackManager.expandedCandidateUrls(from: media)
+        candidateUrls = InlineVideoPlaybackManager.expandedCandidateUrls(from: activeMedia)
         candidateIndex = 0
         loadCurrentCandidate()
     }
 
     private func loadCurrentCandidate() {
-        cleanup()
+        cleanupPlayer(releasePlayer: true)
         guard candidateIndex < candidateUrls.count else {
-            isLoading = false
-            errorMessage = "视频无法播放，请稍后重试"
+            attemptRefreshExpiredMedia()
             return
         }
         let cookie = accountStore.activeAccount?.cookieHeader
@@ -1311,32 +2252,209 @@ struct VideoPlayerSheetView: View {
             loadCurrentCandidate()
             return
         }
-        let p = AVPlayer(playerItem: item)
-        p.automaticallyWaitsToMinimizeStalling = true
-        player = p
+        let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.isMuted = isMuted
+        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        player = newPlayer
+        isVideoFrameReady = false
+        updateBufferingState(true)
+        isPlaying = true
+        attachObservers(to: newPlayer, item: item)
+        newPlayer.play()
+    }
+
+    private func attemptRefreshExpiredMedia() {
+        if !hasRefreshedFromServer, let statusId = presentation.statusIdForRefresh, !statusId.isEmpty {
+            hasRefreshedFromServer = true
+            updateBufferingState(true)
+            Task {
+                if let detail = try? await holder.client.loadStatusDetail(statusId: statusId) {
+                    let refreshed = detail.media ?? detail.retweetedStatus?.media
+                    if let refreshed {
+                        let newUrls = InlineVideoPlaybackManager.expandedCandidateUrls(from: refreshed)
+                        if !newUrls.isEmpty {
+                            activeMedia = refreshed
+                            candidateUrls = newUrls
+                            candidateIndex = 0
+                            loadCurrentCandidate()
+                            return
+                        }
+                    }
+                }
+                updateBufferingState(false)
+                isPlaying = false
+                errorMessage = "视频无法播放，请稍后重试"
+            }
+            return
+        }
+        updateBufferingState(false)
+        isPlaying = false
+        errorMessage = "视频无法播放，请稍后重试"
+    }
+
+    private func attachObservers(to activePlayer: AVPlayer, item: AVPlayerItem) {
+        detachObserversOnly()
+
+        if let dur = activePlayer.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+            duration = dur
+        }
+        if item.presentationSize.width > 1, item.presentationSize.height > 1 {
+            measuredVideoSize = item.presentationSize
+            manager.recordDimensions(item.presentationSize, for: activeMedia)
+        }
+
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.new]) { observedItem, _ in
+            let size = observedItem.presentationSize
+            guard size.width > 1, size.height > 1 else { return }
+            Task { @MainActor in
+                measuredVideoSize = size
+                manager.recordDimensions(size, for: activeMedia)
+            }
+        }
+
         statusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
             Task { @MainActor in
                 switch observedItem.status {
                 case .readyToPlay:
-                    isLoading = false
-                    p.playImmediately(atRate: playbackRate)
+                    let dur = observedItem.duration.seconds
+                    if dur.isFinite && dur > 0 {
+                        duration = dur
+                    }
+                    if observedItem.presentationSize.width > 1, observedItem.presentationSize.height > 1 {
+                        measuredVideoSize = observedItem.presentationSize
+                        manager.recordDimensions(observedItem.presentationSize, for: activeMedia)
+                    }
+                    updateBufferingState(false)
+                    if isPlaying {
+                        activePlayer.playImmediately(atRate: isBoosting ? 2.0 : playbackRate)
+                    }
                 case .failed:
-                    candidateIndex += 1
-                    loadCurrentCandidate()
+                    if !candidateUrls.isEmpty {
+                        candidateIndex += 1
+                        loadCurrentCandidate()
+                    } else {
+                        startFreshPlayback()
+                    }
                 default:
                     break
                 }
             }
         }
-        p.play()
+
+        timeControlObservation = activePlayer.observe(\.timeControlStatus, options: [.new]) { observedPlayer, _ in
+            Task { @MainActor in
+                switch observedPlayer.timeControlStatus {
+                case .playing:
+                    updateBufferingState(false)
+                    isPlaying = true
+                case .waitingToPlayAtSpecifiedRate:
+                    updateBufferingState(true)
+                case .paused:
+                    isPlaying = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        timeObserverToken = activePlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.35, preferredTimescale: 600),
+            queue: .main
+        ) { time in
+            Task { @MainActor in
+                guard !isScrubbing else { return }
+                let sec = time.seconds
+                if sec.isFinite && sec >= 0 {
+                    currentTime = sec
+                }
+                if duration <= 0, let dur = activePlayer.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+                    duration = dur
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                activePlayer.pause()
+                isPlaying = false
+                if isBoosting {
+                    isBoosting = false
+                }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showControls = true
+                }
+            }
+        }
     }
 
-    private func cleanup() {
+    private func updateBufferingState(_ buffering: Bool) {
+        isBuffering = buffering
+        bufferingDelayTask?.cancel()
+        bufferingDelayTask = nil
+        if buffering {
+            bufferingDelayTask = Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if isBuffering {
+                        showBufferingIndicator = true
+                    }
+                }
+            }
+        } else {
+            showBufferingIndicator = false
+        }
+    }
+
+    private func scheduleControlsHide() {
+        hideControlsTask?.cancel()
+        hideControlsTask = Task {
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if isPlaying && !isScrubbing {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func detachObserversOnly() {
+        hideControlsTask?.cancel()
+        hideControlsTask = nil
+        bufferingDelayTask?.cancel()
+        bufferingDelayTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
+        if let token = timeObserverToken, let p = player {
+            p.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+    }
+
+    private func cleanupPlayer(releasePlayer: Bool) {
+        detachObserversOnly()
+        if releasePlayer {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+        }
         player = nil
+        isBuffering = false
+        showBufferingIndicator = false
     }
 
     private func formatRate(_ rate: Float) -> String {
@@ -1344,5 +2462,11 @@ struct VideoPlayerSheetView: View {
             return String(format: "%.0fx", rate)
         }
         return String(format: "%.2gx", rate)
+    }
+
+    private func formatClock(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "0:00" }
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

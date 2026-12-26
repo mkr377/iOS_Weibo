@@ -18,6 +18,9 @@ final class AppCoordinator {
     var galleryPresentation: GalleryPresentation?
     var hiddenGallerySource: GallerySourceIdentity?
 
+    var videoPresentation: VideoPresentation?
+    var hiddenVideoSourceGroupId: String?
+
     var pendingSearchTopic: String?
     var homeScrollToTopTrigger: Int = 0
     var homeRefreshTrigger: Int = 0
@@ -72,6 +75,8 @@ final class AppCoordinator {
     ) {
         guard !images.isEmpty else { return }
         let clampedIndex = min(max(index, 0), images.count - 1)
+        videoPresentation = nil
+        hiddenVideoSourceGroupId = nil
         InlineVideoPlaybackManager.shared.stopAll()
         if timelineMenuExpanded {
             timelineMenuExpanded = false
@@ -85,6 +90,35 @@ final class AppCoordinator {
             initialSourceRect: initialRect,
             sourceCornerRadius: radius
         )
+    }
+
+    func openVideo(_ presentation: VideoPresentation) {
+        galleryPresentation = nil
+        hiddenGallerySource = nil
+        if timelineMenuExpanded {
+            timelineMenuExpanded = false
+        }
+        if let groupId = presentation.sourceCollector?.groupId,
+           presentation.initialSourceRect != nil {
+            hiddenVideoSourceGroupId = groupId
+        }
+        videoPresentation = presentation
+    }
+
+    func setHiddenVideoSource(groupId: String?) {
+        if hiddenVideoSourceGroupId != groupId {
+            hiddenVideoSourceGroupId = groupId
+        }
+    }
+
+    func isVideoSourceHidden(groupId: String) -> Bool {
+        hiddenVideoSourceGroupId == groupId
+    }
+
+    func finishVideoDismiss(id: UUID) {
+        guard videoPresentation?.id == id else { return }
+        hiddenVideoSourceGroupId = nil
+        videoPresentation = nil
     }
 
     func setHiddenGallerySource(groupId: String?, index: Int?) {
@@ -157,6 +191,8 @@ final class AppCoordinator {
         tabNavDepth = [:]
         galleryPresentation = nil
         hiddenGallerySource = nil
+        videoPresentation = nil
+        hiddenVideoSourceGroupId = nil
         if let uid, !uid.isEmpty {
             customGroups = TimelineCacheStore.shared.readGroups(uid: uid)
         } else {

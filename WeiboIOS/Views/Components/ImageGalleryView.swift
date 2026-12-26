@@ -144,7 +144,7 @@ private enum GalleryTransitionPhase: Equatable {
 }
 
 @MainActor
-private func currentWindowSafeAreaInsets() -> UIEdgeInsets {
+func currentWindowSafeAreaInsets() -> UIEdgeInsets {
     for scene in UIApplication.shared.connectedScenes {
         guard let windowScene = scene as? UIWindowScene else { continue }
         if let keyWindow = windowScene.windows.first(where: { $0.isKeyWindow }) {
@@ -167,7 +167,7 @@ private func cachedDisplayImage(for image: FeedImage) -> UIImage? {
         ?? loader.cachedImage(for: image.thumbnailUrl)
 }
 
-private func computeGalleryFitRect(containerSize: CGSize, imageAspect: CGFloat) -> CGRect {
+func computeGalleryFitRect(containerSize: CGSize, imageAspect: CGFloat) -> CGRect {
     let safeW = max(containerSize.width, 1)
     let safeH = max(containerSize.height, 1)
     let safeAspect = max(0.08, min(imageAspect.isFinite && imageAspect > 0 ? imageAspect : 1.0, 12.0))

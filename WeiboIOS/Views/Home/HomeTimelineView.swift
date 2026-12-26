@@ -22,7 +22,6 @@ struct HomeTimelineView: View {
     @State private var hidePillTask: Task<Void, Never>?
 
     @State private var navPath: [AppRoute] = []
-    @State private var playingMedia: FeedMedia?
     @State private var composeTarget: ComposeMode?
 
     private var navActions: TabNavigationActions {
@@ -64,9 +63,6 @@ struct HomeTimelineView: View {
             .enableNativeSwipeBack()
             .navigationDestination(for: AppRoute.self) { route in
                 AppRouteDestinationView(route: route)
-            }
-            .fullScreenCover(item: $playingMedia) { media in
-                VideoPlayerSheetView(media: media)
             }
             .sheet(item: $composeTarget) { mode in
                 ComposeView(mode: mode) {
@@ -144,7 +140,6 @@ struct HomeTimelineView: View {
                                     onTapTopic: { coordinator.openTopicSearch($0) },
                                     onTapMention: { name in coordinator.openTopicSearch(name) },
                                     onExpandLongText: { target in Task { await expandLongText(target) } },
-                                    onPlayVideo: { playingMedia = $0 },
                                     onLike: { target in Task { await toggleLike(target) } },
                                     onComment: { target in
                                         InlineVideoPlaybackManager.shared.stopAll()

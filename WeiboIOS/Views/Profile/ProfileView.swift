@@ -54,7 +54,6 @@ struct ProfileView: View {
     @State private var userSearchResults: [FeedItem] = []
     @State private var isSearchingUserPosts = false
 
-    @State private var playingMedia: FeedMedia?
     @State private var coverBoundsCollector = GalleryBoundsCollector(cornerRadius: 0)
     @State private var avatarBoundsCollector = GalleryBoundsCollector(cornerRadius: 40)
     @State private var albumBoundsCollector = GalleryBoundsCollector(cornerRadius: 0)
@@ -127,9 +126,6 @@ struct ProfileView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .fullScreenCover(item: $playingMedia) { media in
-            VideoPlayerSheetView(media: media)
-        }
         .onChange(of: selectedTab) { _, tab in
             Task { await loadTabIfNeeded(tab) }
         }
@@ -527,7 +523,6 @@ struct ProfileView: View {
                         onTapTopic: { coordinator.openTopicSearch($0) },
                         onTapMention: { name in coordinator.openTopicSearch(name) },
                         onExpandLongText: { target in Task { await expandLongText(target) } },
-                        onPlayVideo: { playingMedia = $0 },
                         onLike: { target in Task { await togglePostLike(target) } },
                         onCopyText: { msg in coordinator.showToast(msg) }
                     )

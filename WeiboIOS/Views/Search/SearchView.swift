@@ -29,7 +29,6 @@ struct SearchView: View {
     @State private var isLoadingMore = false
 
     @State private var navPath: [AppRoute] = []
-    @State private var playingMedia: FeedMedia?
     @FocusState private var isFieldFocused: Bool
 
     private var navActions: TabNavigationActions {
@@ -89,9 +88,6 @@ struct SearchView: View {
             .enableNativeSwipeBack()
             .navigationDestination(for: AppRoute.self) { route in
                 AppRouteDestinationView(route: route)
-            }
-            .fullScreenCover(item: $playingMedia) { media in
-                VideoPlayerSheetView(media: media)
             }
             .task(id: "\(accountStore.activeUid ?? "")-\(accountStore.sessionEpoch)") {
                 if accountStore.isLoggedIn && hotItems.isEmpty {
@@ -402,8 +398,7 @@ struct SearchView: View {
                                     onTapTopic: { topic in
                                         query = topic
                                         Task { await submitSearch() }
-                                    },
-                                    onPlayVideo: { playingMedia = $0 }
+                                    }
                                 )
                                 .onAppear {
                                     if item.id == resultPosts.last?.id {

@@ -135,6 +135,14 @@ struct ContentView: View {
                     .ignoresSafeArea()
                     .zIndex(100)
             }
+
+            // Fullscreen transparent root-level video overlay (source-rect zoom + seamless player handoff + drag dismiss)
+            if let videoPresentation = coordinator.videoPresentation {
+                FullscreenVideoOverlayView(presentation: videoPresentation)
+                    .id(videoPresentation.id)
+                    .ignoresSafeArea()
+                    .zIndex(101)
+            }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .fullScreenCover(isPresented: $coordinator.showLoginSheet) {

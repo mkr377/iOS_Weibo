@@ -35,7 +35,6 @@ struct StatusDetailView: View {
     @State private var likesPage: Int? = 1
     @State private var isLoadingLikes = false
 
-    @State private var playingMedia: FeedMedia?
     @State private var composeMode: ComposeMode?
 
     init(initialItem: FeedItem) {
@@ -82,8 +81,7 @@ struct StatusDetailView: View {
                                     onTapMention: { name in
                                         tabNavigation.pop()
                                         coordinator.openTopicSearch(name)
-                                    },
-                                    onPlayVideo: { playingMedia = $0 }
+                                    }
                                 )
 
                                 Rectangle()
@@ -113,9 +111,6 @@ struct StatusDetailView: View {
             bottomComposerBar
         }
         .toolbar(.hidden, for: .navigationBar)
-        .fullScreenCover(item: $playingMedia) { media in
-            VideoPlayerSheetView(media: media)
-        }
         .sheet(item: $composeMode) { mode in
             ComposeView(mode: mode) {
                 coordinator.showToast("发送成功")
