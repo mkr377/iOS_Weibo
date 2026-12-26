@@ -264,7 +264,25 @@ struct FeedImage: Identifiable, Codable, Hashable, Sendable {
         guard let v = livePhotoVideoUrl, !v.isEmpty else { return false }
         return !isGif
     }
-    var isGif: Bool { type == "gif" }
+    var isGif: Bool { type?.lowercased() == "gif" }
+
+    var livePhotoPlaybackCandidateUrls: [String] {
+        guard let raw = livePhotoVideoUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return []
+        }
+        var urls: [String] = []
+        if raw.lowercased().hasPrefix("http://") {
+            urls.append("https://" + raw.dropFirst(7))
+            urls.append(raw)
+        } else if raw.lowercased().hasPrefix("https://") {
+            urls.append(raw)
+            urls.append("http://" + raw.dropFirst(8))
+        } else {
+            urls.append(raw)
+        }
+        return urls
+    }
 
     var preferredAspectRatio: CGFloat {
         guard let w = width, let h = height, w > 0, h > 0 else { return 1.0 }
@@ -444,11 +462,11 @@ struct FeedMedia: Identifiable, Codable, Hashable, Sendable {
 
     var coverAspectRatio: CGFloat {
         guard let w = coverWidth, let h = coverHeight, w > 0, h > 0 else { return 16.0 / 9.0 }
-        return min(max(CGFloat(w) / CGFloat(h), 0.56), 2.0)
+        return min(max(CGFloat(w) / CGFloat(h), 0.42), 2.35)
     }
 
     var isPortraitVideo: Bool {
-        coverAspectRatio < 0.92
+        coverAspectRatio < 0.95
     }
 }
 

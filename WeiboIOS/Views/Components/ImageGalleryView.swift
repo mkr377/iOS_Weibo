@@ -1,23 +1,37 @@
 import SwiftUI
-import Photos
 import UIKit
+
+private struct ShareFileItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
 
 struct ImageGalleryView: View {
     let images: [FeedImage]
     let initialIndex: Int
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(WeiboAccountStore.self) private var accountStore
 
     @State private var currentIndex: Int
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var dragOffsetY: CGFloat = 0
-    @State private var saveToast: String?
-    @State private var isSaving = false
+    @State private var showActionMenu = false
+    @State private var isBusy = false
+    @State private var statusToast: String?
+    @State private var toastHideTask: Task<Void, Never>?
+    @State private var shareItem: ShareFileItem?
 
     init(images: [FeedImage], initialIndex: Int) {
         self.images = images
         self.initialIndex = initialIndex
         _currentIndex = State(initialValue: min(max(initialIndex, 0), max(0, images.count - 1)))
+    }
+
+    private var currentImage: FeedImage? {
+        guard images.indices.contains(currentIndex) else { return nil }
+        return images[currentIndex]
     }
 
     var body: some View {
@@ -30,9 +44,22 @@ struct ImageGalleryView: View {
                 ForEach(Array(images.enumerated()), id: \.offset) { index, image in
                     ZoomableImagePage(
                         image: image,
+                        isActive: index == currentIndex,
                         scale: index == currentIndex ? $scale : .constant(1.0),
                         lastScale: index == currentIndex ? $lastScale : .constant(1.0),
-                        onSingleTap: { dismiss() }
+                        onSingleTap: {
+                            if showActionMenu {
+                                dismissActionMenu()
+                            } else {
+                                dismiss()
+                            }
+                        },
+                        onLongPress: {
+                            openActionMenu()
+                        },
+                        onLivePhotoFailed: {
+                            showTransientToast("实况视频加载失败，可点击实况按钮重试")
+                        }
                     )
                     .tag(index)
                 }
@@ -40,12 +67,17 @@ struct ImageGalleryView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .offset(y: dragOffsetY)
             .gesture(
-                DragGesture()
+                DragGesture(minimumDistance: 18)
                     .onChanged { value in
-                        guard scale <= 1.01, abs(value.translation.height) > abs(value.translation.width) else { return }
+                        guard !showActionMenu,
+                              scale <= 1.01,
+                              abs(value.translation.height) > abs(value.translation.width) else {
+                            return
+                        }
                         dragOffsetY = value.translation.height
                     }
                     .onEnded { value in
+                        guard !showActionMenu else { return }
                         if abs(value.translation.height) > 110 {
                             dismiss()
                         } else {
@@ -56,149 +88,351 @@ struct ImageGalleryView: View {
                     }
             )
 
+            // Minimal top indicator (Android-matching: no close/save buttons at top)
             VStack {
-                HStack {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-
-                    Spacer()
-
-                    if images.count > 1 {
-                        Text("\(currentIndex + 1) / \(images.count)")
-                            .font(.system(size: 13, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.45), in: Capsule())
-                    }
-
-                    Spacer()
-
-                    Button {
-                        Task { await saveCurrentImage() }
-                    } label: {
-                        Group {
-                            if isSaving {
-                                ProgressView().tint(.white).scaleEffect(0.8)
-                            } else {
-                                Image(systemName: "arrow.down.to.line")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                        .frame(width: 36, height: 36)
-                        .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .disabled(isSaving)
+                if images.count > 1 {
+                    Text("\(currentIndex + 1) / \(images.count)")
+                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.45), radius: 3, x: 0, y: 1)
+                        .padding(.top, 14)
+                        .opacity(max(0.0, 1.0 - abs(dragOffsetY) / 140.0))
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
 
                 Spacer()
 
-                if let saveToast {
-                    Text(saveToast)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 8)
-                        .background(.black.opacity(0.75), in: Capsule())
-                        .padding(.bottom, 30)
-                        .transition(.opacity)
+                if let statusToast {
+                    HStack(spacing: 8) {
+                        if isBusy {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.8)
+                        }
+                        Text(statusToast)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(.black.opacity(0.76), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.75)
+                    )
+                    .padding(.bottom, 34)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
+            .allowsHitTesting(false)
+
+            // Android-style long-press action menu (Save / Save All / Share)
+            if showActionMenu {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        dismissActionMenu()
+                    }
+                    .transition(.opacity)
+
+                actionMenuCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .onAppear {
+            InlineVideoPlaybackManager.shared.stopAll()
         }
         .onChange(of: currentIndex) { _, _ in
             scale = 1.0
             lastScale = 1.0
+            if showActionMenu {
+                showActionMenu = false
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: [item.url])
+                .ignoresSafeArea()
         }
     }
+
+    // MARK: - Long-Press Menu Card
+
+    private var actionMenuCard: some View {
+        VStack(spacing: 0) {
+            actionMenuRow(
+                title: "保存",
+                systemImage: "arrow.down.to.line",
+                disabled: isBusy
+            ) {
+                dismissActionMenu()
+                Task { await saveCurrentImage() }
+            }
+
+            if images.count > 1 {
+                Divider()
+                    .background(.white.opacity(0.16))
+                    .padding(.horizontal, 14)
+
+                actionMenuRow(
+                    title: "保存全部",
+                    systemImage: "square.and.arrow.down.on.square",
+                    disabled: isBusy
+                ) {
+                    dismissActionMenu()
+                    Task { await saveAllImages() }
+                }
+            }
+
+            Divider()
+                .background(.white.opacity(0.16))
+                .padding(.horizontal, 14)
+
+            actionMenuRow(
+                title: "分享",
+                systemImage: "square.and.arrow.up",
+                disabled: isBusy
+            ) {
+                dismissActionMenu()
+                Task { await shareCurrentImage() }
+            }
+        }
+        .frame(width: 224)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .environment(\.colorScheme, .dark)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 22, x: 0, y: 10)
+    }
+
+    private func actionMenuRow(
+        title: String,
+        systemImage: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 22)
+                Text(title)
+                    .font(.system(size: 15.5, weight: .medium))
+                    .foregroundStyle(.white)
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1.0)
+    }
+
+    private func openActionMenu() {
+        guard !showActionMenu else { return }
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.impactOccurred()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+            showActionMenu = true
+        }
+    }
+
+    private func dismissActionMenu() {
+        withAnimation(.easeOut(duration: 0.16)) {
+            showActionMenu = false
+        }
+    }
+
+    // MARK: - Save / Save All / Share Actions
 
     private func saveCurrentImage() async {
-        guard !isSaving, images.indices.contains(currentIndex) else { return }
-        let target = images[currentIndex]
-        isSaving = true
-        defer { isSaving = false }
+        guard !isBusy, let target = currentImage else { return }
+        isBusy = true
+        if target.isLivePhoto {
+            showPersistentToast("正在保存实况照片…")
+        }
+        defer { isBusy = false }
+
         do {
-            let data = try await WeiboImageLoader.shared.fetchRawData(from: target.largeUrl)
-            guard let uiImage = UIImage(data: data) else {
-                showToast("图片格式不支持")
-                return
+            let outcome = try await WeiboMediaSaver.saveImage(
+                target,
+                cookie: accountStore.activeAccount?.cookieHeader
+            )
+            switch outcome {
+            case .savedLivePhoto:
+                showTransientToast("已保存实况照片到相册")
+            case .savedGif:
+                showTransientToast("已保存动图到相册")
+            case .savedPhoto:
+                showTransientToast("已保存到相册")
             }
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                showToast("请在系统设置中允许访问相册")
-                return
-            }
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: uiImage)
-            }
-            showToast("已保存到相册")
         } catch {
-            showToast("保存失败，请稍后重试")
+            showTransientToast(error.localizedDescription)
         }
     }
 
-    private func showToast(_ text: String) {
-        withAnimation { saveToast = text }
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            withAnimation { saveToast = nil }
+    private func saveAllImages() async {
+        guard !isBusy, !images.isEmpty else { return }
+        isBusy = true
+        defer { isBusy = false }
+
+        guard await WeiboMediaSaver.ensurePhotoAddPermission() else {
+            showTransientToast(WeiboMediaSaveError.permissionDenied.localizedDescription)
+            return
+        }
+
+        let cookie = accountStore.activeAccount?.cookieHeader
+        let total = images.count
+        var savedCount = 0
+
+        for (index, item) in images.enumerated() {
+            showPersistentToast("正在保存 \(index + 1) / \(total)…")
+            if (try? await WeiboMediaSaver.saveImage(item, cookie: cookie)) != nil {
+                savedCount += 1
+            }
+        }
+
+        if savedCount == total {
+            showTransientToast("已保存全部 \(total) 张图片")
+        } else if savedCount > 0 {
+            showTransientToast("已保存 \(savedCount) / \(total) 张图片")
+        } else {
+            showTransientToast("保存失败，请稍后重试")
+        }
+    }
+
+    private func shareCurrentImage() async {
+        guard !isBusy, let target = currentImage else { return }
+        isBusy = true
+        showPersistentToast("正在准备分享…")
+        defer { isBusy = false }
+
+        do {
+            let fileURL = try await WeiboMediaSaver.prepareShareItem(for: target)
+            clearToastImmediately()
+            shareItem = ShareFileItem(url: fileURL)
+        } catch {
+            showTransientToast("分享失败，请稍后重试")
+        }
+    }
+
+    private func showPersistentToast(_ text: String) {
+        toastHideTask?.cancel()
+        toastHideTask = nil
+        withAnimation(.easeOut(duration: 0.16)) {
+            statusToast = text
+        }
+    }
+
+    private func showTransientToast(_ text: String) {
+        toastHideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            statusToast = text
+        }
+        toastHideTask = Task {
+            try? await Task.sleep(for: .seconds(2.1))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeIn(duration: 0.18)) {
+                    statusToast = nil
+                }
+            }
+        }
+    }
+
+    private func clearToastImmediately() {
+        toastHideTask?.cancel()
+        toastHideTask = nil
+        withAnimation(.easeOut(duration: 0.12)) {
+            statusToast = nil
         }
     }
 }
 
+// MARK: - Single Zoomable Page with Live Photo Support
+
 private struct ZoomableImagePage: View {
     let image: FeedImage
+    let isActive: Bool
     @Binding var scale: CGFloat
     @Binding var lastScale: CGFloat
     let onSingleTap: () -> Void
+    let onLongPress: () -> Void
+    let onLivePhotoFailed: () -> Void
 
     @State private var fullImage: UIImage?
     @State private var previewImage: UIImage?
     @State private var failed = false
+    @State private var isLivePlaying = false
+    @State private var livePlayToken = 0
 
     var body: some View {
         ZStack {
             if let display = fullImage ?? previewImage {
-                Image(uiImage: display)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .gesture(
-                        MagnifyGesture()
-                            .onChanged { value in
-                                scale = min(max(lastScale * value.magnification, 1.0), 5.0)
-                            }
-                            .onEnded { _ in
-                                lastScale = scale
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                            if scale > 1.2 {
-                                scale = 1.0
-                                lastScale = 1.0
-                            } else {
-                                scale = 2.5
-                                lastScale = 2.5
+                ZStack {
+                    Color.clear
+
+                    Image(uiImage: display)
+                        .resizable()
+                        .scaledToFit()
+                        .overlay {
+                            if image.isLivePhoto {
+                                LivePhotoOverlayPlayer(
+                                    image: image,
+                                    isPlaying: isActive && isLivePlaying,
+                                    playToken: livePlayToken,
+                                    videoGravity: .resizeAspectFill,
+                                    muted: false,
+                                    onEnded: {
+                                        isLivePlaying = false
+                                    },
+                                    onFailed: {
+                                        onLivePhotoFailed()
+                                    }
+                                )
                             }
                         }
+                        .clipped()
+                        .scaleEffect(scale)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            scale = min(max(lastScale * value.magnification, 1.0), 5.0)
+                        }
+                        .onEnded { _ in
+                            lastScale = scale
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        if scale > 1.2 {
+                            scale = 1.0
+                            lastScale = 1.0
+                        } else {
+                            scale = 2.5
+                            lastScale = 2.5
+                        }
                     }
-                    .onTapGesture(count: 1) {
-                        if scale <= 1.05 { onSingleTap() }
-                    }
+                }
+                .onTapGesture(count: 1) {
+                    if scale <= 1.05 { onSingleTap() }
+                }
+                .onLongPressGesture(minimumDuration: 0.42) {
+                    onLongPress()
+                }
 
                 if fullImage == nil {
                     ProgressView()
                         .tint(.white)
+                        .allowsHitTesting(false)
                 }
             } else if failed {
                 VStack(spacing: 8) {
@@ -209,11 +443,61 @@ private struct ZoomableImagePage: View {
                         .font(.footnote)
                         .foregroundStyle(.gray)
                 }
+                .contentShape(Rectangle())
+                .onTapGesture { onSingleTap() }
             } else {
                 ProgressView().tint(.white)
             }
+
+            // Live Photo click-to-play / replay button
+            if image.isLivePhoto {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Button {
+                            toggleLivePlayback()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: isLivePlaying ? "livephoto.play" : "livephoto")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .symbolEffect(.pulse, isActive: isLivePlaying)
+                                Text(isLivePlaying ? "播放中" : "实况")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.56), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(.white.opacity(isLivePlaying ? 0.55 : 0.24), lineWidth: 0.8)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 16)
+                        .padding(.bottom, 22)
+
+                        Spacer()
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if isActive && image.isLivePhoto {
+                triggerLivePlayback()
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active && image.isLivePhoto {
+                triggerLivePlayback()
+            } else {
+                isLivePlaying = false
+            }
+        }
+        .onDisappear {
+            isLivePlaying = false
+        }
         .task(id: image.largeUrl) {
             failed = false
             previewImage = WeiboImageLoader.shared.cachedImage(for: image.thumbnailUrl)
@@ -230,6 +514,19 @@ private struct ZoomableImagePage: View {
                     failed = true
                 }
             }
+        }
+    }
+
+    private func triggerLivePlayback() {
+        livePlayToken += 1
+        isLivePlaying = true
+    }
+
+    private func toggleLivePlayback() {
+        if isLivePlaying {
+            isLivePlaying = false
+        } else {
+            triggerLivePlayback()
         }
     }
 }

@@ -677,48 +677,175 @@ enum WeiboJsonParser {
         )
     }
 
+    private static func parseImageType(_ info: [String: Any]) -> String? {
+        guard let raw = stringValue(info["type"])?.lowercased(), !raw.isEmpty else { return nil }
+        switch raw {
+        case "live", "live_photo", "livephoto":
+            return "livephoto"
+        case "gif":
+            return "gif"
+        case "video", "videos":
+            return "video"
+        default:
+            return raw
+        }
+    }
+
+    private static func parseLivePhotoVideoUrl(_ info: [String: Any]) -> String? {
+        let livePhotoObj = info["live_photo"] as? [String: Any]
+        let livePhotoInfoObj = info["live_photo_info"] as? [String: Any]
+        let candidates: [String?] = [
+            stringValue(info["video"]),
+            stringValue(info["video_hd"]),
+            stringValue(info["videoSrc"]),
+            stringValue(info["live_photo_video_url"]),
+            stringValue(info["livephoto_video_url"]),
+            stringValue(livePhotoObj?["video"]),
+            stringValue(livePhotoObj?["video_hd"]),
+            stringValue(livePhotoInfoObj?["video"]),
+            stringValue(livePhotoInfoObj?["video_hd"]),
+        ]
+        for raw in candidates {
+            if let normalized = normalizeUrl(raw), !normalized.isEmpty {
+                return normalized
+            }
+        }
+        return nil
+    }
+
+    private static func feedImage(fromPicInfo info: [String: Any], pid: String) -> FeedImage? {
+        let bmiddle = info["bmiddle"] as? [String: Any]
+        let orj360 = info["orj360"] as? [String: Any]
+        let large = info["large"] as? [String: Any]
+        let largest = info["largest"] as? [String: Any]
+        let mw2000 = info["mw2000"] as? [String: Any]
+        let woriginal = info["woriginal"] as? [String: Any]
+        let original = info["original"] as? [String: Any]
+        let thumb = info["thumbnail"] as? [String: Any]
+
+        let thumbUrl = normalizeUrl(
+            stringValue(bmiddle?["url"])
+                ?? stringValue(orj360?["url"])
+                ?? stringValue(thumb?["url"])
+                ?? stringValue(large?["url"])
+        ) ?? ""
+        let largeUrl = normalizeUrl(
+            stringValue(largest?["url"])
+                ?? stringValue(mw2000?["url"])
+                ?? stringValue(woriginal?["url"])
+                ?? stringValue(original?["url"])
+                ?? stringValue(large?["url"])
+                ?? stringValue(bmiddle?["url"])
+        ) ?? thumbUrl
+        guard !largeUrl.isEmpty else { return nil }
+
+        let liveVideo = parseLivePhotoVideoUrl(info)
+        let imgType = parseImageType(info)
+        let resolvedType: String?
+        if imgType == "gif" {
+            resolvedType = "gif"
+        } else if imgType == "livephoto" || (liveVideo?.isEmpty == false) {
+            resolvedType = "livephoto"
+        } else {
+            resolvedType = imgType
+        }
+
+        let sizeSource = largest ?? mw2000 ?? woriginal ?? original ?? large ?? bmiddle
+        let width = intValue(sizeSource?["width"]) ?? intValue(large?["width"]) ?? intValue(bmiddle?["width"])
+        let height = intValue(sizeSource?["height"]) ?? intValue(large?["height"]) ?? intValue(bmiddle?["height"])
+
+        return FeedImage(
+            id: pid,
+            thumbnailUrl: thumbUrl.isEmpty ? largeUrl : thumbUrl,
+            largeUrl: largeUrl,
+            livePhotoVideoUrl: liveVideo,
+            width: width,
+            height: height,
+            type: resolvedType
+        )
+    }
+
+    private static func parseMixMediaImages(from status: [String: Any]) -> [FeedImage] {
+        guard let mixInfo = status["mix_media_info"] as? [String: Any],
+              let items = dictArray(mixInfo["items"]) else {
+            return []
+        }
+        var result: [FeedImage] = []
+        for item in items {
+            guard stringValue(item["type"])?.lowercased() == "pic",
+                  let data = item["data"] as? [String: Any] else {
+                continue
+            }
+            let pid = stringValue(data["pic_id"])
+                ?? stringValue(data["object_id"])
+                ?? stringValue(data["id"])
+                ?? UUID().uuidString
+            if let img = feedImage(fromPicInfo: data, pid: pid) {
+                result.append(img)
+            }
+        }
+        return result
+    }
+
+    private static func mergeDuplicateFeedImages(_ images: [FeedImage]) -> [FeedImage] {
+        var order: [String] = []
+        var grouped: [String: FeedImage] = [:]
+        for img in images {
+            let key: String
+            let trimmedId = img.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedId.isEmpty && !trimmedId.lowercased().hasPrefix("http") {
+                key = "id:\(trimmedId.components(separatedBy: ".").first ?? trimmedId)"
+            } else {
+                let raw = (img.largeUrl.isEmpty ? img.thumbnailUrl : img.largeUrl)
+                    .components(separatedBy: "?").first ?? ""
+                key = "url:\(raw)"
+            }
+            if let existing = grouped[key] {
+                let mergedLive = existing.livePhotoVideoUrl ?? img.livePhotoVideoUrl
+                let mergedType: String?
+                if existing.isGif || img.isGif {
+                    mergedType = "gif"
+                } else if mergedLive?.isEmpty == false || existing.type == "livephoto" || img.type == "livephoto" {
+                    mergedType = (mergedLive?.isEmpty == false) ? "livephoto" : (existing.type ?? img.type)
+                } else {
+                    mergedType = existing.type ?? img.type
+                }
+                grouped[key] = FeedImage(
+                    id: existing.id,
+                    thumbnailUrl: existing.thumbnailUrl.isEmpty ? img.thumbnailUrl : existing.thumbnailUrl,
+                    largeUrl: existing.largeUrl.isEmpty ? img.largeUrl : existing.largeUrl,
+                    livePhotoVideoUrl: mergedLive,
+                    width: existing.width ?? img.width,
+                    height: existing.height ?? img.height,
+                    type: mergedType
+                )
+            } else {
+                order.append(key)
+                grouped[key] = img
+            }
+        }
+        return order.compactMap { grouped[$0] }
+    }
+
     private static func parseImages(from status: [String: Any]) -> [FeedImage] {
+        var fromStatus: [FeedImage] = []
         // Desktop AJAX pic_infos
         if let picInfos = status["pic_infos"] as? [String: [String: Any]] {
             let picIds = (status["pic_ids"] as? [String]) ?? Array(picInfos.keys)
-            var result: [FeedImage] = []
             for pid in picIds {
-                guard let info = picInfos[pid] else { continue }
-                let bmiddle = info["bmiddle"] as? [String: Any]
-                let large = info["large"] as? [String: Any]
-                let largest = info["largest"] as? [String: Any]
-                let original = info["original"] as? [String: Any]
-                let thumb = info["thumbnail"] as? [String: Any]
-
-                let thumbUrl = normalizeUrl(
-                    stringValue(bmiddle?["url"])
-                        ?? stringValue(large?["url"])
-                        ?? stringValue(thumb?["url"])
-                ) ?? ""
-                let largeUrl = normalizeUrl(
-                    stringValue(largest?["url"])
-                        ?? stringValue(original?["url"])
-                        ?? stringValue(large?["url"])
-                        ?? stringValue(bmiddle?["url"])
-                ) ?? thumbUrl
-                guard !largeUrl.isEmpty else { continue }
-
-                let liveVideo = normalizeUrl(stringValue(info["video"]))
-                let picType = stringValue(info["type"])?.lowercased()
-                let width = intValue(large?["width"]) ?? intValue(bmiddle?["width"])
-                let height = intValue(large?["height"]) ?? intValue(bmiddle?["height"])
-
-                result.append(FeedImage(
-                    id: pid,
-                    thumbnailUrl: thumbUrl,
-                    largeUrl: largeUrl,
-                    livePhotoVideoUrl: liveVideo,
-                    width: width,
-                    height: height,
-                    type: picType
-                ))
+                guard let info = picInfos[pid],
+                      let img = feedImage(fromPicInfo: info, pid: pid) else {
+                    continue
+                }
+                fromStatus.append(img)
             }
-            if !result.isEmpty { return result }
+        }
+
+        // Mixed media images (often carry Live Photo video metadata alongside pic_infos)
+        let fromMixMedia = parseMixMediaImages(from: status)
+        let combined = fromMixMedia.isEmpty ? fromStatus : (fromMixMedia + fromStatus)
+        if !combined.isEmpty {
+            return mergeDuplicateFeedImages(combined)
         }
 
         // m.weibo.cn pics array fallback (used in search results)
@@ -730,14 +857,24 @@ enum WeiboJsonParser {
                 let large = normalizeUrl(stringValue(largeDict?["url"])) ?? thumb
                 guard let finalLarge = large, !finalLarge.isEmpty else { return nil }
                 let geo = (largeDict?["geo"] as? [String: Any]) ?? (pic["geo"] as? [String: Any])
+                let liveVideo = parseLivePhotoVideoUrl(pic)
+                let rawType = parseImageType(pic)
+                let resolvedType: String?
+                if rawType == "gif" {
+                    resolvedType = "gif"
+                } else if rawType == "livephoto" || (liveVideo?.isEmpty == false) {
+                    resolvedType = "livephoto"
+                } else {
+                    resolvedType = rawType
+                }
                 return FeedImage(
                     id: pid,
                     thumbnailUrl: thumb ?? finalLarge,
                     largeUrl: finalLarge,
-                    livePhotoVideoUrl: normalizeUrl(stringValue(pic["videoSrc"])),
+                    livePhotoVideoUrl: liveVideo,
                     width: intValue(geo?["width"]),
                     height: intValue(geo?["height"]),
-                    type: stringValue(pic["type"])?.lowercased()
+                    type: resolvedType
                 )
             }
         }
@@ -796,31 +933,40 @@ enum WeiboJsonParser {
         pageInfo: [String: Any]?,
         mediaInfo: [String: Any]?
     ) -> (width: Int?, height: Int?) {
-        if let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any],
-           let w = intValue(bigPic["width"]), let h = intValue(bigPic["height"]), w > 0, h > 0 {
-            return (w, h)
-        }
-        if let pagePic = pageInfo?["page_pic"] as? [String: Any],
-           let w = intValue(pagePic["width"]), let h = intValue(pagePic["height"]), w > 0, h > 0 {
-            return (w, h)
-        }
+        let orientation = stringValue(mediaInfo?["video_orientation"])?.lowercased()
+        let isExplicitPortrait = (orientation == "vertical" || orientation == "portrait")
+
+        // Prefer real video stream dimensions from playback_list first so landscape cropped covers
+        // do not force portrait videos into wide letterboxed containers.
         let playbackEntries = dictArray(mediaInfo?["playback_list"])
             ?? dictArray((mediaInfo?["playback_list"] as? [String: Any])?["play_info"])
         if let entries = playbackEntries {
             for entry in entries {
                 let playInfo = (entry["play_info"] as? [String: Any]) ?? entry
+                let mime = stringValue(playInfo["mime"])?.lowercased() ?? ""
+                if mime.contains("audio") { continue }
                 if let w = intValue(playInfo["width"]), let h = intValue(playInfo["height"]), w > 0, h > 0 {
                     return (w, h)
                 }
             }
         }
-        if let orientation = stringValue(mediaInfo?["video_orientation"])?.lowercased() {
-            if orientation == "vertical" || orientation == "portrait" {
-                return (9, 16)
+        if let bigPic = (mediaInfo?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any],
+           let w = intValue(bigPic["width"]), let h = intValue(bigPic["height"]), w > 0, h > 0 {
+            if !(isExplicitPortrait && w > h) {
+                return (w, h)
             }
-            if orientation == "horizontal" || orientation == "landscape" {
-                return (16, 9)
+        }
+        if let pagePic = pageInfo?["page_pic"] as? [String: Any],
+           let w = intValue(pagePic["width"]), let h = intValue(pagePic["height"]), w > 0, h > 0 {
+            if !(isExplicitPortrait && w > h) {
+                return (w, h)
             }
+        }
+        if isExplicitPortrait {
+            return (9, 16)
+        }
+        if orientation == "horizontal" || orientation == "landscape" {
+            return (16, 9)
         }
         return (nil, nil)
     }
@@ -1241,7 +1387,9 @@ enum WeiboJsonParser {
             guard let pid = stringValue(entry["pid"]) else { return nil }
             let url = "https://wx1.sinaimg.cn/mw690/\(pid).jpg"
             let large = "https://wx1.sinaimg.cn/large/\(pid).jpg"
-            let liveVideo = normalizeUrl(stringValue(entry["video"]))
+            let liveVideo = parseLivePhotoVideoUrl(entry)
+            let rawType = parseImageType(entry)
+            let resolvedType = (rawType == "gif") ? "gif" : ((liveVideo?.isEmpty == false || rawType == "livephoto") ? "livephoto" : rawType)
             return FeedImage(
                 id: pid,
                 thumbnailUrl: url,
@@ -1249,7 +1397,7 @@ enum WeiboJsonParser {
                 livePhotoVideoUrl: liveVideo,
                 width: nil,
                 height: nil,
-                type: stringValue(entry["type"])
+                type: resolvedType
             )
         }
     }

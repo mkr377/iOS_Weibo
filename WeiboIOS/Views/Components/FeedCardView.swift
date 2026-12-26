@@ -380,60 +380,146 @@ struct ImageGridView: View {
     let onTap: (Int) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var playingLiveIndex: Int? = nil
+    @State private var livePlayToken: Int = 0
+
+    private var playbackManager: InlineVideoPlaybackManager { InlineVideoPlaybackManager.shared }
 
     private var columns: [GridItem] {
         let count = images.count == 4 ? 2 : min(3, max(1, images.count))
         return Array(repeating: GridItem(.flexible(), spacing: 5), count: count)
     }
 
-    var body: some View {
-        if images.count == 1, let first = images.first {
-            let ratio = max(first.preferredAspectRatio, 0.65)
-            let maxW: CGFloat = 240
-            let maxH: CGFloat = 280
-            let displayWidth = min(maxW, maxH * ratio)
-            let displayHeight = displayWidth / ratio
-            Color.clear
-                .frame(width: displayWidth, height: displayHeight)
-                .overlay {
-                    WeiboRemoteImage(
-                        urlString: first.displayUrl(for: quality, isSingleImage: true),
-                        fallbackUrlString: first.fallbackDisplayUrl(for: quality),
-                        contentMode: .fill
-                    )
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(alignment: .bottomTrailing) {
-                    badge(for: first)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .onTapGesture { onTap(0) }
+    private func livePlaybackId(for index: Int, image: FeedImage) -> String {
+        "livephoto-\(image.id)-\(index)"
+    }
+
+    private func toggleInlineLivePhoto(index: Int, image: FeedImage) {
+        let id = livePlaybackId(for: index, image: image)
+        if playingLiveIndex == index && playbackManager.activePlaybackId == id {
+            playingLiveIndex = nil
+            playbackManager.deactivate(id)
         } else {
-            LazyVGrid(columns: columns, spacing: 6) {
-                ForEach(Array(images.prefix(9).enumerated()), id: \.offset) { index, image in
-                    Color.clear
-                        .aspectRatio(1, contentMode: .fit)
-                        .overlay {
-                            WeiboRemoteImage(
-                                urlString: image.displayUrl(for: quality, isSingleImage: false),
-                                fallbackUrlString: image.fallbackDisplayUrl(for: quality),
-                                contentMode: .fill
+            playbackManager.activate(id)
+            livePlayToken += 1
+            playingLiveIndex = index
+        }
+    }
+
+    var body: some View {
+        Group {
+            if images.count == 1, let first = images.first {
+                let ratio = max(first.preferredAspectRatio, 0.65)
+                let maxW: CGFloat = 240
+                let maxH: CGFloat = 280
+                let displayWidth = min(maxW, maxH * ratio)
+                let displayHeight = displayWidth / ratio
+                let liveId = livePlaybackId(for: 0, image: first)
+                let isLiveActive = first.isLivePhoto && playingLiveIndex == 0 && playbackManager.activePlaybackId == liveId
+
+                Color.clear
+                    .frame(width: displayWidth, height: displayHeight)
+                    .overlay {
+                        WeiboRemoteImage(
+                            urlString: first.displayUrl(for: quality, isSingleImage: true),
+                            fallbackUrlString: first.fallbackDisplayUrl(for: quality),
+                            contentMode: .fill
+                        )
+                    }
+                    .overlay {
+                        if first.isLivePhoto {
+                            LivePhotoOverlayPlayer(
+                                image: first,
+                                isPlaying: isLiveActive,
+                                playToken: livePlayToken,
+                                videoGravity: .resizeAspectFill,
+                                muted: false,
+                                onEnded: {
+                                    if playingLiveIndex == 0 {
+                                        playingLiveIndex = nil
+                                    }
+                                    playbackManager.deactivate(liveId)
+                                }
                             )
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(alignment: .bottomTrailing) {
-                            badge(for: image)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture {
+                        if isLiveActive {
+                            playingLiveIndex = nil
+                            playbackManager.deactivate(liveId)
                         }
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .onTapGesture { onTap(index) }
+                        onTap(0)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        badge(for: first, index: 0, isLivePlaying: isLiveActive)
+                    }
+            } else {
+                LazyVGrid(columns: columns, spacing: 6) {
+                    ForEach(Array(images.prefix(9).enumerated()), id: \.offset) { index, image in
+                        let liveId = livePlaybackId(for: index, image: image)
+                        let isLiveActive = image.isLivePhoto && playingLiveIndex == index && playbackManager.activePlaybackId == liveId
+
+                        Color.clear
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay {
+                                WeiboRemoteImage(
+                                    urlString: image.displayUrl(for: quality, isSingleImage: false),
+                                    fallbackUrlString: image.fallbackDisplayUrl(for: quality),
+                                    contentMode: .fill
+                                )
+                            }
+                            .overlay {
+                                if image.isLivePhoto {
+                                    LivePhotoOverlayPlayer(
+                                        image: image,
+                                        isPlaying: isLiveActive,
+                                        playToken: livePlayToken,
+                                        videoGravity: .resizeAspectFill,
+                                        muted: false,
+                                        onEnded: {
+                                            if playingLiveIndex == index {
+                                                playingLiveIndex = nil
+                                            }
+                                            playbackManager.deactivate(liveId)
+                                        }
+                                    )
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .onTapGesture {
+                                if isLiveActive {
+                                    playingLiveIndex = nil
+                                    playbackManager.deactivate(liveId)
+                                }
+                                onTap(index)
+                            }
+                            .overlay(alignment: .bottomTrailing) {
+                                badge(for: image, index: index, isLivePlaying: isLiveActive)
+                            }
+                    }
                 }
+                .frame(maxWidth: images.count == 4 ? 240 : .infinity, alignment: .leading)
             }
-            .frame(maxWidth: images.count == 4 ? 240 : .infinity, alignment: .leading)
+        }
+        .onChange(of: playbackManager.activePlaybackId) { _, newValue in
+            guard let activeIdx = playingLiveIndex, images.indices.contains(activeIdx) else { return }
+            if newValue != livePlaybackId(for: activeIdx, image: images[activeIdx]) {
+                playingLiveIndex = nil
+            }
+        }
+        .onDisappear {
+            if let activeIdx = playingLiveIndex, images.indices.contains(activeIdx) {
+                playbackManager.deactivate(livePlaybackId(for: activeIdx, image: images[activeIdx]))
+                playingLiveIndex = nil
+            }
         }
     }
 
     @ViewBuilder
-    private func badge(for image: FeedImage) -> some View {
+    private func badge(for image: FeedImage, index: Int, isLivePlaying: Bool) -> some View {
         if image.isGif {
             Text("GIF")
                 .font(.system(size: 9.5, weight: .bold))
@@ -443,13 +529,27 @@ struct ImageGridView: View {
                 .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
                 .padding(5)
         } else if image.isLivePhoto {
-            Text("LIVE")
-                .font(.system(size: 9.5, weight: .bold))
+            Button {
+                toggleInlineLivePhoto(index: index, image: image)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: isLivePlaying ? "livephoto.play" : "livephoto")
+                        .font(.system(size: 10, weight: .semibold))
+                        .symbolEffect(.pulse, isActive: isLivePlaying)
+                    Text("LIVE")
+                        .font(.system(size: 9.5, weight: .bold))
+                }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
-                .padding(5)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(.black.opacity(isLivePlaying ? 0.72 : 0.56), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(.white.opacity(isLivePlaying ? 0.5 : 0.2), lineWidth: 0.6)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(5)
         }
     }
 }

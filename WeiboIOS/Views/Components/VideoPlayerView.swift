@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import CoreVideo
 import Observation
 
 // MARK: - Shared Inline Playback Manager
@@ -11,6 +12,8 @@ final class InlineVideoPlaybackManager {
     static let shared = InlineVideoPlaybackManager()
 
     var activePlaybackId: String?
+    var measuredDimensions: [String: CGSize] = [:]
+    var measuredContentAspectRatios: [String: CGFloat] = [:]
 
     func activate(_ id: String) {
         activePlaybackId = id
@@ -24,6 +27,29 @@ final class InlineVideoPlaybackManager {
 
     func stopAll() {
         activePlaybackId = nil
+    }
+
+    private func dimensionKey(for media: FeedMedia) -> String {
+        let primary = media.streamUrl.isEmpty ? media.id : media.streamUrl
+        return primary.components(separatedBy: "?").first ?? primary
+    }
+
+    func cachedDimensions(for media: FeedMedia) -> CGSize? {
+        measuredDimensions[dimensionKey(for: media)]
+    }
+
+    func recordDimensions(_ size: CGSize, for media: FeedMedia) {
+        guard size.width > 1, size.height > 1 else { return }
+        measuredDimensions[dimensionKey(for: media)] = size
+    }
+
+    func cachedContentAspectRatio(for media: FeedMedia) -> CGFloat? {
+        measuredContentAspectRatios[dimensionKey(for: media)]
+    }
+
+    func recordContentAspectRatio(_ ratio: CGFloat, for media: FeedMedia) {
+        guard ratio.isFinite, ratio > 0.2, ratio < 3.0 else { return }
+        measuredContentAspectRatios[dimensionKey(for: media)] = ratio
     }
 
     static func makePlayerItem(urlString: String, cookie: String?) -> AVPlayerItem? {
@@ -69,6 +95,144 @@ final class InlineVideoPlaybackManager {
     }
 }
 
+// MARK: - Lightweight Pillarbox Black-Bar Detector
+
+private enum VideoBlackBarResult {
+    case inconclusive
+    case none
+    case croppedAspect(CGFloat)
+}
+
+private enum VideoBlackBarDetector {
+    /// Inspects a decoded BGRA video frame for symmetric encoded black pillarboxes on the left and right edges
+    /// (common when portrait content is re-encoded inside a landscape container on Weibo).
+    static func detectHorizontalPillarbox(in pixelBuffer: CVPixelBuffer) -> VideoBlackBarResult {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width >= 64, height >= 64 else { return .none }
+
+        let rawAspect = CGFloat(width) / CGFloat(height)
+        guard rawAspect > 1.05 else { return .none }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return .inconclusive
+        }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let buffer = baseAddress.assumingMemoryBound(to: UInt8.self)
+
+        let rowCount = 12
+        let colStep = max(1, width / 240)
+        let contentThreshold: UInt8 = 24
+
+        var leftEdges: [Int] = []
+        var rightEdges: [Int] = []
+        leftEdges.reserveCapacity(rowCount)
+        rightEdges.reserveCapacity(rowCount)
+
+        for i in 0..<rowCount {
+            let yFraction = 0.15 + (0.70 * Double(i) / Double(max(rowCount - 1, 1)))
+            let y = min(max(Int(Double(height) * yFraction), 0), height - 1)
+            let rowStart = y * bytesPerRow
+
+            var leftFound = width
+            var x = 0
+            while x < width {
+                let offset = rowStart + x * 4
+                let b = buffer[offset]
+                let g = buffer[offset + 1]
+                let r = buffer[offset + 2]
+                if max(r, max(g, b)) > contentThreshold {
+                    leftFound = x
+                    break
+                }
+                x += colStep
+            }
+
+            var rightFound = -1
+            x = width - 1
+            while x >= 0 {
+                let offset = rowStart + x * 4
+                let b = buffer[offset]
+                let g = buffer[offset + 1]
+                let r = buffer[offset + 2]
+                if max(r, max(g, b)) > contentThreshold {
+                    rightFound = x
+                    break
+                }
+                x -= colStep
+            }
+
+            if leftFound < rightFound {
+                leftEdges.append(leftFound)
+                rightEdges.append(rightFound)
+            }
+        }
+
+        // Frame is mostly pitch-black (e.g. fade-in intro); wait for a brighter frame.
+        guard leftEdges.count >= 6 else { return .inconclusive }
+
+        leftEdges.sort()
+        rightEdges.sort()
+        let conservativeLeft = leftEdges[min(1, leftEdges.count - 1)]
+        let conservativeRight = rightEdges[max(0, rightEdges.count - 2)]
+        guard conservativeRight > conservativeLeft else { return .inconclusive }
+
+        let leftFrac = CGFloat(conservativeLeft) / CGFloat(width)
+        let rightFrac = CGFloat(width - 1 - conservativeRight) / CGFloat(width)
+        let contentFrac = 1.0 - leftFrac - rightFrac
+
+        guard leftFrac >= 0.075,
+              rightFrac >= 0.075,
+              abs(leftFrac - rightFrac) <= 0.07,
+              contentFrac >= 0.24,
+              contentFrac <= 0.84 else {
+            return .none
+        }
+
+        // Verify that the detected border strips are genuinely dark while the center carries real visual content.
+        var centerLumaSum = 0
+        var centerSamples = 0
+        var borderLumaSum = 0
+        var borderSamples = 0
+        let leftProbeX = max(0, conservativeLeft / 2)
+        let rightProbeX = min(width - 1, conservativeRight + (width - 1 - conservativeRight) / 2)
+        let centerSpan = max(1, conservativeRight - conservativeLeft)
+
+        for i in 0..<8 {
+            let yFraction = 0.20 + (0.60 * Double(i) / 7.0)
+            let y = min(max(Int(Double(height) * yFraction), 0), height - 1)
+            let rowStart = y * bytesPerRow
+
+            for probeX in [leftProbeX, rightProbeX] {
+                let off = rowStart + probeX * 4
+                borderLumaSum += Int(max(buffer[off], max(buffer[off + 1], buffer[off + 2])))
+                borderSamples += 1
+            }
+            for k in 1...4 {
+                let cx = conservativeLeft + (centerSpan * k) / 5
+                let off = rowStart + cx * 4
+                centerLumaSum += Int(max(buffer[off], max(buffer[off + 1], buffer[off + 2])))
+                centerSamples += 1
+            }
+        }
+
+        guard centerSamples > 0, borderSamples > 0 else { return .inconclusive }
+        let avgCenterLuma = centerLumaSum / centerSamples
+        let avgBorderLuma = borderLumaSum / borderSamples
+        if avgCenterLuma < 26 {
+            return .inconclusive
+        }
+        guard avgBorderLuma <= 18 else { return .none }
+
+        let effectiveAspect = rawAspect * contentFrac
+        guard effectiveAspect > 0.30, effectiveAspect < 1.15 else { return .none }
+        return .croppedAspect(effectiveAspect)
+    }
+}
+
 // MARK: - Lightweight AVPlayerLayer Surface
 
 private final class PlayerLayerUIView: UIView {
@@ -80,8 +244,10 @@ private final class PlayerLayerUIView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
-        playerLayer.videoGravity = .resizeAspect
+        backgroundColor = .clear
+        isOpaque = false
+        playerLayer.backgroundColor = UIColor.clear.cgColor
+        playerLayer.videoGravity = .resizeAspectFill
     }
 
     required init?(coder: NSCoder) {
@@ -91,21 +257,62 @@ private final class PlayerLayerUIView: UIView {
 
 private struct InlinePlayerSurfaceView: UIViewRepresentable {
     let player: AVPlayer
-    var videoGravity: AVLayerVideoGravity = .resizeAspect
+    var videoGravity: AVLayerVideoGravity = .resizeAspectFill
+    var onReadyForDisplay: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onReadyForDisplay: onReadyForDisplay)
+    }
 
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView()
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
+        context.coordinator.observe(layer: view.playerLayer)
         return view
     }
 
     func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
+        context.coordinator.onReadyForDisplay = onReadyForDisplay
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
+            context.coordinator.observe(layer: uiView.playerLayer)
         }
         if uiView.playerLayer.videoGravity != videoGravity {
             uiView.playerLayer.videoGravity = videoGravity
+        }
+    }
+
+    final class Coordinator {
+        var onReadyForDisplay: (() -> Void)?
+        private var readyObservation: NSKeyValueObservation?
+        private var notified = false
+
+        init(onReadyForDisplay: (() -> Void)?) {
+            self.onReadyForDisplay = onReadyForDisplay
+        }
+
+        func observe(layer: AVPlayerLayer) {
+            readyObservation?.invalidate()
+            notified = false
+            if layer.isReadyForDisplay {
+                notified = true
+                let cb = onReadyForDisplay
+                DispatchQueue.main.async { cb?() }
+                return
+            }
+            readyObservation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] observed, _ in
+                guard observed.isReadyForDisplay else { return }
+                DispatchQueue.main.async {
+                    guard let self, !self.notified else { return }
+                    self.notified = true
+                    self.onReadyForDisplay?()
+                }
+            }
+        }
+
+        deinit {
+            readyObservation?.invalidate()
         }
     }
 }
@@ -128,9 +335,11 @@ struct InlineVideoPlayerCard: View {
     @State private var player: AVPlayer?
     @State private var isPlaying = false
     @State private var isBuffering = false
+    @State private var showBufferingIndicator = false
+    @State private var isVideoFrameReady = false
     @State private var isMuted = false
     @State private var playbackRate: Float = 1.0
-    @State private var showControls = true
+    @State private var showControls = false
     @State private var errorMessage: String?
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
@@ -139,11 +348,17 @@ struct InlineVideoPlayerCard: View {
     @State private var candidateUrls: [String] = []
     @State private var candidateIndex: Int = 0
     @State private var hasRefreshedFromServer = false
+    @State private var measuredVideoSize: CGSize?
+    @State private var detectedContentAspect: CGFloat?
     @State private var statusObservation: NSKeyValueObservation?
     @State private var timeControlObservation: NSKeyValueObservation?
+    @State private var presentationSizeObservation: NSKeyValueObservation?
     @State private var timeObserverToken: Any?
     @State private var endObserver: NSObjectProtocol?
+    @State private var videoOutput: AVPlayerItemVideoOutput?
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var bufferingDelayTask: Task<Void, Never>?
+    @State private var blackBarProbeTask: Task<Void, Never>?
 
     private let rates: [Float] = [0.75, 1.0, 1.5, 2.0]
 
@@ -161,32 +376,47 @@ struct InlineVideoPlayerCard: View {
         self.onOpenFullscreen = onOpenFullscreen
         _activeMedia = State(initialValue: media)
         _duration = State(initialValue: Double(media.durationSeconds ?? 0))
+        _measuredVideoSize = State(initialValue: InlineVideoPlaybackManager.shared.cachedDimensions(for: media))
+        _detectedContentAspect = State(initialValue: InlineVideoPlaybackManager.shared.cachedContentAspectRatio(for: media))
     }
 
     private var isActive: Bool {
         manager.activePlaybackId == playbackId
     }
 
+    private var rawVideoAspectRatio: CGFloat {
+        if let size = measuredVideoSize, size.width > 1, size.height > 1 {
+            return size.width / size.height
+        }
+        return activeMedia.coverAspectRatio
+    }
+
+    private var effectiveAspectRatio: CGFloat {
+        let raw = detectedContentAspect ?? rawVideoAspectRatio
+        return min(max(raw, 0.42), 2.35)
+    }
+
+    private var activeVideoGravity: AVLayerVideoGravity {
+        if detectedContentAspect != nil {
+            return .resizeAspectFill
+        }
+        return abs(effectiveAspectRatio - rawVideoAspectRatio) < 0.08 ? .resizeAspectFill : .resizeAspect
+    }
+
     @ViewBuilder
     private var sizedSurfacePlaceholder: some View {
-        let ratio = activeMedia.coverAspectRatio
-        if ratio < 0.92 {
-            // Portrait video: keep compact width left-aligned instead of stretching full width
-            let height: CGFloat = isQuoted ? 226 : 262
-            let width = min(max(height * ratio, 132), isQuoted ? 182 : 212)
+        let ratio = effectiveAspectRatio
+        if ratio < 1.0 {
+            // Portrait video: cap max height and match exact video aspect ratio (zero side black bars),
+            // matching Android's feedVideoFeedLayout proportion rule.
+            let maxHeight: CGFloat = isQuoted ? 286 : 344
             Color.black
-                .frame(width: width, height: height)
-        } else if ratio < 1.45 {
-            // Square / 4:3 video: cap height and scale width proportionally
-            let height: CGFloat = isQuoted ? 186 : 216
-            let width = min(max(height * ratio, 174), isQuoted ? 248 : 284)
-            Color.black
-                .frame(width: width, height: height)
+                .aspectRatio(ratio, contentMode: .fit)
+                .frame(maxWidth: maxHeight * ratio)
         } else {
-            // Standard landscape video (16:9 etc.): fit strictly inside container width with natural aspect ratio
-            let displayRatio = min(max(ratio, 1.45), 2.0)
+            // Landscape / square video: fill container width at exact video aspect ratio.
             Color.black
-                .aspectRatio(displayRatio, contentMode: .fit)
+                .aspectRatio(ratio, contentMode: .fit)
         }
     }
 
@@ -195,23 +425,35 @@ struct InlineVideoPlayerCard: View {
             .overlay {
                 ZStack {
                     if isActive, let player {
-                        InlinePlayerSurfaceView(player: player, videoGravity: .resizeAspect)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    showControls.toggle()
+                        if !isVideoFrameReady, let cover = activeMedia.coverUrl {
+                            Color.clear
+                                .overlay {
+                                    WeiboRemoteImage(urlString: cover, contentMode: .fill)
                                 }
-                                if showControls && isPlaying {
-                                    scheduleControlsHide()
-                                }
-                            }
+                                .clipped()
+                                .allowsHitTesting(false)
+                        }
 
-                        if isBuffering && errorMessage == nil {
+                        InlinePlayerSurfaceView(
+                            player: player,
+                            videoGravity: activeVideoGravity,
+                            onReadyForDisplay: {
+                                isVideoFrameReady = true
+                            }
+                        )
+                        .opacity(isVideoFrameReady ? 1 : 0.01)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            toggleControlsVisibility()
+                        }
+
+                        if showBufferingIndicator && errorMessage == nil {
                             ProgressView()
                                 .tint(.white)
-                                .scaleEffect(1.1)
-                                .padding(14)
-                                .background(.black.opacity(0.45), in: Circle())
+                                .scaleEffect(1.0)
+                                .padding(12)
+                                .background(.black.opacity(0.42), in: Circle())
+                                .allowsHitTesting(false)
                         }
 
                         if let errorMessage {
@@ -248,6 +490,7 @@ struct InlineVideoPlayerCard: View {
                             .background(.black.opacity(0.65))
                         } else if showControls {
                             inlineControlsOverlay
+                                .transition(.opacity)
                         }
                     } else {
                         posterOverlay
@@ -256,7 +499,14 @@ struct InlineVideoPlayerCard: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .animation(.easeInOut(duration: 0.32), value: effectiveAspectRatio)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: media.id) { _, _ in
+                activeMedia = media
+                measuredVideoSize = manager.cachedDimensions(for: media)
+                detectedContentAspect = manager.cachedContentAspectRatio(for: media)
+                duration = Double(media.durationSeconds ?? 0)
+            }
             .onChange(of: manager.activePlaybackId) { _, newValue in
                 if newValue != playbackId && player != nil {
                     cleanupPlayer()
@@ -339,7 +589,10 @@ struct InlineVideoPlayerCard: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .allowsHitTesting(false)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                toggleControlsVisibility()
+            }
 
             // Center Play/Pause
             Button {
@@ -457,11 +710,132 @@ struct InlineVideoPlayerCard: View {
 
     // MARK: - Playback Lifecycle
 
+    private func toggleControlsVisibility() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            showControls.toggle()
+        }
+        if showControls && isPlaying {
+            scheduleControlsHide()
+        } else {
+            hideControlsTask?.cancel()
+            hideControlsTask = nil
+        }
+    }
+
+    private func updateBufferingState(_ buffering: Bool) {
+        isBuffering = buffering
+        bufferingDelayTask?.cancel()
+        bufferingDelayTask = nil
+        if buffering {
+            bufferingDelayTask = Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if isBuffering {
+                        showBufferingIndicator = true
+                    }
+                }
+            }
+        } else {
+            showBufferingIndicator = false
+        }
+    }
+
+    private func updateMeasuredVideoSize(_ size: CGSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        if let existing = measuredVideoSize,
+           abs(existing.width - size.width) < 1,
+           abs(existing.height - size.height) < 1 {
+            return
+        }
+        measuredVideoSize = size
+        manager.recordDimensions(size, for: activeMedia)
+    }
+
+    private func loadTrackDimensions(from asset: AVAsset) {
+        Task {
+            guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+                  let track = tracks.first,
+                  let naturalSize = try? await track.load(.naturalSize),
+                  let preferredTransform = try? await track.load(.preferredTransform) else {
+                return
+            }
+            let transformed = naturalSize.applying(preferredTransform)
+            let displaySize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+            await MainActor.run {
+                updateMeasuredVideoSize(displaySize)
+            }
+        }
+    }
+
+    private func scheduleBlackBarDetection(for item: AVPlayerItem, output: AVPlayerItemVideoOutput) {
+        guard detectedContentAspect == nil else {
+            item.remove(output)
+            videoOutput = nil
+            return
+        }
+        blackBarProbeTask?.cancel()
+        blackBarProbeTask = Task {
+            let probeDelaysMs: [Int] = [300, 700, 1100]
+            for delayMs in probeDelaysMs {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled else { return }
+                let outcome = await MainActor.run { () -> VideoBlackBarResult? in
+                    guard self.player?.currentItem === item else { return nil }
+                    // Only probe encoded horizontal pillarboxes when the displayed video itself is landscape.
+                    // Native portrait videos (including 90/270-degree rotated tracks) already resize cleanly
+                    // via measuredVideoSize without pixel scanning.
+                    guard self.rawVideoAspectRatio > 1.05 else { return .none }
+                    let currentItemTime = item.currentTime()
+                    guard currentItemTime.isValid, !currentItemTime.isIndefinite else {
+                        return .inconclusive
+                    }
+                    guard output.hasNewPixelBuffer(forItemTime: currentItemTime),
+                          let buffer = output.copyPixelBuffer(forItemTime: currentItemTime, itemTimeForDisplay: nil) else {
+                        return .inconclusive
+                    }
+                    let bufW = CGFloat(CVPixelBufferGetWidth(buffer))
+                    let bufH = CGFloat(CVPixelBufferGetHeight(buffer))
+                    guard bufW > 1, bufH > 1, abs((bufW / bufH) - self.rawVideoAspectRatio) < 0.18 else {
+                        return .none
+                    }
+                    return VideoBlackBarDetector.detectHorizontalPillarbox(in: buffer)
+                }
+                guard let outcome else { return }
+                switch outcome {
+                case .inconclusive:
+                    continue
+                case .none:
+                    await MainActor.run {
+                        item.remove(output)
+                        if self.videoOutput === output { self.videoOutput = nil }
+                    }
+                    return
+                case .croppedAspect(let croppedRatio):
+                    await MainActor.run {
+                        self.detectedContentAspect = croppedRatio
+                        self.manager.recordContentAspectRatio(croppedRatio, for: self.activeMedia)
+                        item.remove(output)
+                        if self.videoOutput === output { self.videoOutput = nil }
+                    }
+                    return
+                }
+            }
+            await MainActor.run {
+                item.remove(output)
+                if self.videoOutput === output { self.videoOutput = nil }
+            }
+        }
+    }
+
     private func startPlayback(resetCandidates: Bool) {
         InlineVideoPlaybackManager.configureAudioSession()
         manager.activate(playbackId)
         errorMessage = nil
-        showControls = true
+        // Match Android: start cleanly with all inline overlay buttons hidden; tap once to reveal.
+        showControls = false
+        hideControlsTask?.cancel()
+        hideControlsTask = nil
 
         if resetCandidates {
             candidateUrls = InlineVideoPlaybackManager.expandedCandidateUrls(from: activeMedia)
@@ -485,12 +859,30 @@ struct InlineVideoPlayerCard: View {
             return
         }
 
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelBufferPixelFormatType_32BGRA)
+        ])
+        if detectedContentAspect == nil {
+            item.add(output)
+            videoOutput = output
+        }
+
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.isMuted = isMuted
         newPlayer.automaticallyWaitsToMinimizeStalling = true
         player = newPlayer
-        isBuffering = true
+        isVideoFrameReady = false
+        updateBufferingState(true)
         isPlaying = true
+        loadTrackDimensions(from: item.asset)
+
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.initial, .new]) { observedItem, _ in
+            let size = observedItem.presentationSize
+            guard size.width > 1, size.height > 1 else { return }
+            Task { @MainActor in
+                updateMeasuredVideoSize(size)
+            }
+        }
 
         statusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
             Task { @MainActor in
@@ -500,9 +892,14 @@ struct InlineVideoPlayerCard: View {
                     if dur.isFinite && dur > 0 {
                         duration = dur
                     }
-                    isBuffering = false
+                    if observedItem.presentationSize.width > 1, observedItem.presentationSize.height > 1 {
+                        updateMeasuredVideoSize(observedItem.presentationSize)
+                    }
+                    updateBufferingState(false)
                     newPlayer.playImmediately(atRate: playbackRate)
-                    scheduleControlsHide()
+                    if let activeOutput = videoOutput, observedItem === newPlayer.currentItem {
+                        scheduleBlackBarDetection(for: observedItem, output: activeOutput)
+                    }
                 case .failed:
                     advanceToNextCandidate()
                 default:
@@ -515,10 +912,10 @@ struct InlineVideoPlayerCard: View {
             Task { @MainActor in
                 switch observedPlayer.timeControlStatus {
                 case .playing:
-                    isBuffering = false
+                    updateBufferingState(false)
                     isPlaying = true
                 case .waitingToPlayAtSpecifiedRate:
-                    isBuffering = true
+                    updateBufferingState(true)
                 case .paused:
                     isPlaying = false
                 @unknown default:
@@ -550,9 +947,8 @@ struct InlineVideoPlayerCard: View {
         ) { _ in
             Task { @MainActor in
                 newPlayer.seek(to: .zero)
-                isPlaying = false
-                showControls = true
-                hideControlsTask?.cancel()
+                currentTime = 0
+                stopPlayback()
             }
         }
 
@@ -571,7 +967,7 @@ struct InlineVideoPlayerCard: View {
     private func attemptRefreshExpiredMedia() {
         if !hasRefreshedFromServer, let statusId = statusIdForRefresh, !statusId.isEmpty {
             hasRefreshedFromServer = true
-            isBuffering = true
+            updateBufferingState(true)
             Task {
                 if let detail = try? await holder.client.loadStatusDetail(statusId: statusId) {
                     let refreshed = detail.media ?? detail.retweetedStatus?.media
@@ -586,13 +982,13 @@ struct InlineVideoPlayerCard: View {
                         }
                     }
                 }
-                isBuffering = false
+                updateBufferingState(false)
                 isPlaying = false
                 errorMessage = "视频加载失败，可点击重试"
             }
             return
         }
-        isBuffering = false
+        updateBufferingState(false)
         isPlaying = false
         errorMessage = "视频加载失败，可点击重试"
     }
@@ -610,7 +1006,10 @@ struct InlineVideoPlayerCard: View {
             InlineVideoPlaybackManager.configureAudioSession()
             player.playImmediately(atRate: playbackRate)
             isPlaying = true
-            scheduleControlsHide()
+            hideControlsTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showControls = false
+            }
         }
     }
 
@@ -622,10 +1021,20 @@ struct InlineVideoPlayerCard: View {
     private func cleanupPlayer() {
         hideControlsTask?.cancel()
         hideControlsTask = nil
+        bufferingDelayTask?.cancel()
+        bufferingDelayTask = nil
+        blackBarProbeTask?.cancel()
+        blackBarProbeTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
+        if let output = videoOutput, let currentItem = player?.currentItem {
+            currentItem.remove(output)
+        }
+        videoOutput = nil
         if let token = timeObserverToken, let p = player {
             p.removeTimeObserver(token)
         }
@@ -639,6 +1048,9 @@ struct InlineVideoPlayerCard: View {
         player = nil
         isPlaying = false
         isBuffering = false
+        showBufferingIndicator = false
+        isVideoFrameReady = false
+        showControls = false
     }
 
     private func scheduleControlsHide() {
