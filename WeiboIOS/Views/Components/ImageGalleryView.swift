@@ -18,6 +18,7 @@ struct ImageGalleryView: View {
     @State private var lastScale: CGFloat = 1.0
     @State private var dragOffsetY: CGFloat = 0
     @State private var showActionMenu = false
+    @State private var menuOpenedAt: Date = .distantPast
     @State private var isBusy = false
     @State private var statusToast: String?
     @State private var toastHideTask: Task<Void, Never>?
@@ -54,7 +55,7 @@ struct ImageGalleryView: View {
                                 dismiss()
                             }
                         },
-                        onLongPress: {
+                        onLongPressBegan: {
                             openActionMenu()
                         },
                         onLivePhotoFailed: {
@@ -131,7 +132,9 @@ struct ImageGalleryView: View {
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        dismissActionMenu()
+                        if Date().timeIntervalSince(menuOpenedAt) > 0.15 {
+                            dismissActionMenu()
+                        }
                     }
                     .transition(.opacity)
 
@@ -141,6 +144,10 @@ struct ImageGalleryView: View {
         }
         .onAppear {
             InlineVideoPlaybackManager.shared.stopAll()
+        }
+        .task(id: currentIndex) {
+            let cookie = accountStore.activeAccount?.cookieHeader
+            await WeiboLivePhotoCache.shared.prefetch(images: images, around: currentIndex, cookie: cookie)
         }
         .onChange(of: currentIndex) { _, _ in
             scale = 1.0
@@ -235,9 +242,10 @@ struct ImageGalleryView: View {
 
     private func openActionMenu() {
         guard !showActionMenu else { return }
+        menuOpenedAt = Date()
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
             showActionMenu = true
         }
     }
@@ -362,14 +370,46 @@ private struct ZoomableImagePage: View {
     @Binding var scale: CGFloat
     @Binding var lastScale: CGFloat
     let onSingleTap: () -> Void
-    let onLongPress: () -> Void
+    let onLongPressBegan: () -> Void
     let onLivePhotoFailed: () -> Void
 
     @State private var fullImage: UIImage?
     @State private var previewImage: UIImage?
     @State private var failed = false
-    @State private var isLivePlaying = false
-    @State private var livePlayToken = 0
+    @State private var isLivePlaying: Bool
+    @State private var isLiveLoading = false
+    @State private var livePlayToken: Int
+
+    init(
+        image: FeedImage,
+        isActive: Bool,
+        scale: Binding<CGFloat>,
+        lastScale: Binding<CGFloat>,
+        onSingleTap: @escaping () -> Void,
+        onLongPressBegan: @escaping () -> Void,
+        onLivePhotoFailed: @escaping () -> Void
+    ) {
+        self.image = image
+        self.isActive = isActive
+        self._scale = scale
+        self._lastScale = lastScale
+        self.onSingleTap = onSingleTap
+        self.onLongPressBegan = onLongPressBegan
+        self.onLivePhotoFailed = onLivePhotoFailed
+
+        let cachedFull = WeiboImageLoader.shared.cachedImage(for: image.largeUrl)
+        let cachedPreview: UIImage? = cachedFull
+            ?? WeiboImageLoader.shared.cachedImage(for: image.displayUrl(for: .standard, isSingleImage: true))
+            ?? WeiboImageLoader.shared.cachedImage(for: image.displayUrl(for: .standard, isSingleImage: false))
+            ?? WeiboImageLoader.shared.cachedImage(for: image.displayUrl(for: .saver, isSingleImage: false))
+            ?? WeiboImageLoader.shared.cachedImage(for: image.thumbnailUrl)
+
+        _fullImage = State(initialValue: cachedFull)
+        _previewImage = State(initialValue: cachedPreview)
+        let autoPlay = isActive && image.isLivePhoto
+        _isLivePlaying = State(initialValue: autoPlay)
+        _livePlayToken = State(initialValue: autoPlay ? 1 : 0)
+    }
 
     var body: some View {
         ZStack {
@@ -388,10 +428,15 @@ private struct ZoomableImagePage: View {
                                     playToken: livePlayToken,
                                     videoGravity: .resizeAspectFill,
                                     muted: false,
+                                    onLoadingChanged: { loading in
+                                        isLiveLoading = loading
+                                    },
                                     onEnded: {
+                                        isLiveLoading = false
                                         isLivePlaying = false
                                     },
                                     onFailed: {
+                                        isLiveLoading = false
                                         onLivePhotoFailed()
                                     }
                                 )
@@ -401,8 +446,21 @@ private struct ZoomableImagePage: View {
                         .scaleEffect(scale)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
+                .overlay {
+                    GalleryTouchOverlay(
+                        longPressDuration: 0.30,
+                        onSingleTap: {
+                            if scale <= 1.05 { onSingleTap() }
+                        },
+                        onDoubleTap: {
+                            toggleDoubleTapZoom()
+                        },
+                        onLongPressBegan: {
+                            onLongPressBegan()
+                        }
+                    )
+                }
+                .simultaneousGesture(
                     MagnifyGesture()
                         .onChanged { value in
                             scale = min(max(lastScale * value.magnification, 1.0), 5.0)
@@ -411,23 +469,6 @@ private struct ZoomableImagePage: View {
                             lastScale = scale
                         }
                 )
-                .onTapGesture(count: 2) {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                        if scale > 1.2 {
-                            scale = 1.0
-                            lastScale = 1.0
-                        } else {
-                            scale = 2.5
-                            lastScale = 2.5
-                        }
-                    }
-                }
-                .onTapGesture(count: 1) {
-                    if scale <= 1.05 { onSingleTap() }
-                }
-                .onLongPressGesture(minimumDuration: 0.42) {
-                    onLongPress()
-                }
 
                 if fullImage == nil {
                     ProgressView()
@@ -443,13 +484,41 @@ private struct ZoomableImagePage: View {
                         .font(.footnote)
                         .foregroundStyle(.gray)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture { onSingleTap() }
             } else {
-                ProgressView().tint(.white)
+                ZStack {
+                    Color.clear
+                    if image.isLivePhoto {
+                        // Start downloading & playing immediately even while still image finishes decoding.
+                        LivePhotoOverlayPlayer(
+                            image: image,
+                            isPlaying: isActive && isLivePlaying,
+                            playToken: livePlayToken,
+                            videoGravity: .resizeAspect,
+                            muted: false,
+                            onLoadingChanged: { loading in
+                                isLiveLoading = loading
+                            },
+                            onEnded: {
+                                isLiveLoading = false
+                                isLivePlaying = false
+                            },
+                            onFailed: {
+                                isLiveLoading = false
+                                onLivePhotoFailed()
+                            }
+                        )
+                    }
+                    ProgressView().tint(.white)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { onSingleTap() }
             }
 
-            // Live Photo click-to-play / replay button
+            // Live Photo click-to-play / replay button (sits above touch overlay so clicks never dismiss)
             if image.isLivePhoto {
                 VStack {
                     Spacer()
@@ -458,10 +527,17 @@ private struct ZoomableImagePage: View {
                             toggleLivePlayback()
                         } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: isLivePlaying ? "livephoto.play" : "livephoto")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .symbolEffect(.pulse, isActive: isLivePlaying)
-                                Text(isLivePlaying ? "播放中" : "实况")
+                                if isLiveLoading {
+                                    ProgressView()
+                                        .tint(.white)
+                                        .scaleEffect(0.72)
+                                        .frame(width: 14, height: 14)
+                                } else {
+                                    Image(systemName: isLivePlaying ? "livephoto.play" : "livephoto")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .symbolEffect(.pulse, isActive: isLivePlaying)
+                                }
+                                Text(isLiveLoading ? "加载中" : (isLivePlaying ? "播放中" : "实况"))
                                     .font(.system(size: 12.5, weight: .semibold))
                             }
                             .foregroundStyle(.white)
@@ -483,24 +559,25 @@ private struct ZoomableImagePage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            if isActive && image.isLivePhoto {
-                triggerLivePlayback()
-            }
-        }
         .onChange(of: isActive) { _, active in
             if active && image.isLivePhoto {
                 triggerLivePlayback()
             } else {
+                isLiveLoading = false
                 isLivePlaying = false
             }
         }
         .onDisappear {
+            isLiveLoading = false
             isLivePlaying = false
         }
         .task(id: image.largeUrl) {
             failed = false
-            previewImage = WeiboImageLoader.shared.cachedImage(for: image.thumbnailUrl)
+            if previewImage == nil {
+                previewImage = WeiboImageLoader.shared.cachedImage(for: image.displayUrl(for: .standard, isSingleImage: true))
+                    ?? WeiboImageLoader.shared.cachedImage(for: image.displayUrl(for: .standard, isSingleImage: false))
+                    ?? WeiboImageLoader.shared.cachedImage(for: image.thumbnailUrl)
+            }
             if let cachedLarge = WeiboImageLoader.shared.cachedImage(for: image.largeUrl) {
                 fullImage = cachedLarge
                 return
@@ -517,6 +594,18 @@ private struct ZoomableImagePage: View {
         }
     }
 
+    private func toggleDoubleTapZoom() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            if scale > 1.2 {
+                scale = 1.0
+                lastScale = 1.0
+            } else {
+                scale = 2.5
+                lastScale = 2.5
+            }
+        }
+    }
+
     private func triggerLivePlayback() {
         livePlayToken += 1
         isLivePlaying = true
@@ -524,6 +613,7 @@ private struct ZoomableImagePage: View {
 
     private func toggleLivePlayback() {
         if isLivePlaying {
+            isLiveLoading = false
             isLivePlaying = false
         } else {
             triggerLivePlayback()

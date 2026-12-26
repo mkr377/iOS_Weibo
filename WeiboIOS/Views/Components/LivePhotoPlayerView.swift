@@ -1,10 +1,184 @@
 import SwiftUI
 import AVFoundation
 import CoreMedia
+import CryptoKit
 import ImageIO
 import Photos
 import UIKit
 import UniformTypeIdentifiers
+
+// MARK: - Live Photo Local Disk Cache & Concurrent Prefetcher
+
+actor WeiboLivePhotoCache {
+    static let shared = WeiboLivePhotoCache()
+
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 35
+        config.httpMaximumConnectionsPerHost = 6
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    private let cacheDirectory: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches.appendingPathComponent("WeiboLivePhotoCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private var inFlightTasks: [String: Task<URL?, Never>] = [:]
+    private let maxDiskBytes: Int64 = 150 * 1024 * 1024
+
+    private func stableKey(for candidates: [String]) -> String {
+        let raw = candidates.first ?? ""
+        guard var comps = URLComponents(string: raw) else { return raw }
+        if let items = comps.queryItems, !items.isEmpty {
+            let transient: Set<String> = ["expires", "ssig", "kid"]
+            let filtered = items.filter { !transient.contains($0.name.lowercased()) }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        return comps.string ?? raw
+    }
+
+    private func fileURL(for key: String) -> URL {
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return cacheDirectory.appendingPathComponent("\(hex).mov")
+    }
+
+    func cachedFileURL(for image: FeedImage) -> URL? {
+        let candidates = image.livePhotoPlaybackCandidateUrls
+        guard !candidates.isEmpty else { return nil }
+        let path = fileURL(for: stableKey(for: candidates))
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 1024 else {
+            return nil
+        }
+        return path
+    }
+
+    func localVideoURL(for image: FeedImage, cookie: String?) async -> URL? {
+        let candidates = image.livePhotoPlaybackCandidateUrls
+        guard !candidates.isEmpty else { return nil }
+        let key = stableKey(for: candidates)
+        let targetURL = fileURL(for: key)
+
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: targetURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value > 1024 {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: targetURL.path)
+            return targetURL
+        }
+
+        if let existing = inFlightTasks[key] {
+            return await existing.value
+        }
+
+        let downloadSession = self.session
+        let task = Task<URL?, Never> {
+            for rawUrl in candidates {
+                guard !Task.isCancelled else { return nil }
+                guard let url = URL(string: rawUrl) else { continue }
+                var request = URLRequest(url: url)
+                request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
+                request.setValue(WeiboClient.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+                request.setValue("*/*", forHTTPHeaderField: "Accept")
+                if let cookie, !cookie.isEmpty {
+                    request.setValue(cookie, forHTTPHeaderField: "Cookie")
+                }
+                do {
+                    let (data, response) = try await downloadSession.data(for: request)
+                    guard let http = response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode),
+                          data.count > 1024 else {
+                        continue
+                    }
+                    try data.write(to: targetURL, options: .atomic)
+                    return targetURL
+                } catch {
+                    continue
+                }
+            }
+            return nil
+        }
+
+        inFlightTasks[key] = task
+        let result = await task.value
+        inFlightTasks[key] = nil
+        if result != nil {
+            pruneIfNeeded()
+        }
+        return result
+    }
+
+    func prefetch(images: [FeedImage], around index: Int, cookie: String?) {
+        guard !images.isEmpty else { return }
+        let offsets = [0, 1, -1]
+        for offset in offsets {
+            let idx = index + offset
+            guard images.indices.contains(idx) else { continue }
+            let target = images[idx]
+            guard target.isLivePhoto else { continue }
+            if cachedFileURL(for: target) != nil { continue }
+            Task {
+                _ = await self.localVideoURL(for: target, cookie: cookie)
+            }
+        }
+    }
+
+    func diskCacheSizeBytes() -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+               let size = values.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
+    }
+
+    func clearAll() {
+        for (_, task) in inFlightTasks {
+            task.cancel()
+        }
+        inFlightTasks.removeAll()
+        try? FileManager.default.removeItem(at: cacheDirectory)
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    private func pruneIfNeeded() {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for url in urls {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let date = vals?.contentModificationDate ?? .distantPast
+            entries.append((url, size, date))
+            total += size
+        }
+        guard total > maxDiskBytes else { return }
+        entries.sort { $0.date < $1.date }
+        let targetLimit = maxDiskBytes * 2 / 3
+        for entry in entries where total > targetLimit {
+            try? FileManager.default.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+}
 
 // MARK: - Transparent AVPlayerLayer Surface for Live Photos
 
@@ -20,7 +194,7 @@ private final class LivePhotoLayerUIView: UIView {
         backgroundColor = .clear
         isOpaque = false
         playerLayer.backgroundColor = UIColor.clear.cgColor
-        playerLayer.videoGravity = .resizeAspect
+        playerLayer.videoGravity = .resizeAspectFill
     }
 
     required init?(coder: NSCoder) {
@@ -29,7 +203,7 @@ private final class LivePhotoLayerUIView: UIView {
 }
 
 private struct LivePhotoLayerView: UIViewRepresentable {
-    let player: AVPlayer
+    let player: AVPlayer?
     let videoGravity: AVLayerVideoGravity
     let onReadyForDisplay: () -> Void
 
@@ -41,18 +215,20 @@ private struct LivePhotoLayerView: UIViewRepresentable {
         let view = LivePhotoLayerUIView()
         view.playerLayer.player = player
         view.playerLayer.videoGravity = videoGravity
-        context.coordinator.observe(layer: view.playerLayer)
+        context.coordinator.observe(layer: view.playerLayer, player: player)
         return view
     }
 
     func updateUIView(_ uiView: LivePhotoLayerUIView, context: Context) {
         context.coordinator.onReadyForDisplay = onReadyForDisplay
-        if uiView.playerLayer.player !== player {
-            uiView.playerLayer.player = player
-            context.coordinator.observe(layer: uiView.playerLayer)
-        }
         if uiView.playerLayer.videoGravity != videoGravity {
             uiView.playerLayer.videoGravity = videoGravity
+        }
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+            context.coordinator.observe(layer: uiView.playerLayer, player: player)
+        } else if player != nil && uiView.playerLayer.isReadyForDisplay {
+            context.coordinator.notifyReadyIfNeeded()
         }
     }
 
@@ -65,22 +241,29 @@ private struct LivePhotoLayerView: UIViewRepresentable {
             self.onReadyForDisplay = onReadyForDisplay
         }
 
-        func observe(layer: AVPlayerLayer) {
+        func observe(layer: AVPlayerLayer, player: AVPlayer?) {
             readyObservation?.invalidate()
+            readyObservation = nil
             notified = false
+            guard player != nil else { return }
             if layer.isReadyForDisplay {
-                notified = true
-                let cb = onReadyForDisplay
-                DispatchQueue.main.async { cb() }
+                notifyReadyIfNeeded()
                 return
             }
-            readyObservation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] observed, _ in
+            readyObservation = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] observed, _ in
                 guard observed.isReadyForDisplay else { return }
                 DispatchQueue.main.async {
-                    guard let self, !self.notified else { return }
-                    self.notified = true
-                    self.onReadyForDisplay()
+                    self?.notifyReadyIfNeeded()
                 }
+            }
+        }
+
+        func notifyReadyIfNeeded() {
+            guard !notified else { return }
+            notified = true
+            let callback = onReadyForDisplay
+            DispatchQueue.main.async {
+                callback()
             }
         }
 
@@ -90,14 +273,15 @@ private struct LivePhotoLayerView: UIViewRepresentable {
     }
 }
 
-// MARK: - Reusable Live Photo Overlay Player
+// MARK: - Reusable Live Photo Overlay Player (Disk-Cached Instant Playback)
 
 struct LivePhotoOverlayPlayer: View {
     let image: FeedImage
     let isPlaying: Bool
     let playToken: Int
-    var videoGravity: AVLayerVideoGravity = .resizeAspect
+    var videoGravity: AVLayerVideoGravity = .resizeAspectFill
     var muted: Bool = false
+    var onLoadingChanged: ((Bool) -> Void)? = nil
     var onEnded: () -> Void
     var onFailed: (() -> Void)? = nil
 
@@ -105,99 +289,115 @@ struct LivePhotoOverlayPlayer: View {
 
     @State private var player: AVPlayer?
     @State private var isFrameVisible = false
-    @State private var candidateUrls: [String] = []
-    @State private var candidateIndex: Int = 0
     @State private var statusObservation: NSKeyValueObservation?
+    @State private var timeObserverToken: Any?
     @State private var endObserver: NSObjectProtocol?
 
+    private var taskKey: String {
+        isPlaying ? "play|\(image.id)|\(playToken)" : "idle|\(image.id)"
+    }
+
     var body: some View {
-        Group {
-            if let player, isPlaying {
-                LivePhotoLayerView(
-                    player: player,
-                    videoGravity: videoGravity,
-                    onReadyForDisplay: {
-                        withAnimation(.easeIn(duration: 0.14)) {
-                            isFrameVisible = true
-                        }
-                    }
-                )
-                .opacity(isFrameVisible ? 1 : 0)
+        // Keep AVPlayerLayer continuously mounted so assigning a player never races with layer attachment.
+        LivePhotoLayerView(
+            player: isPlaying ? player : nil,
+            videoGravity: videoGravity,
+            onReadyForDisplay: {
+                revealFrameIfPlaying()
             }
-        }
+        )
+        .opacity(isPlaying && isFrameVisible ? 1 : 0)
         .allowsHitTesting(false)
-        .onAppear {
-            if isPlaying {
-                startPlayback()
-            }
-        }
-        .onChange(of: isPlaying) { _, active in
-            if active {
-                startPlayback()
-            } else {
-                stopAndCleanup()
-            }
-        }
-        .onChange(of: playToken) { _, _ in
-            if isPlaying {
-                startPlayback()
-            }
+        .task(id: taskKey) {
+            await runPlaybackLifecycle()
         }
         .onDisappear {
             stopAndCleanup()
         }
     }
 
-    private func startPlayback() {
-        let urls = image.livePhotoPlaybackCandidateUrls
-        guard !urls.isEmpty else {
+    @MainActor
+    private func runPlaybackLifecycle() async {
+        stopAndCleanup()
+        guard isPlaying else {
+            onLoadingChanged?(false)
+            return
+        }
+        let candidates = image.livePhotoPlaybackCandidateUrls
+        guard !candidates.isEmpty else {
+            onLoadingChanged?(false)
             onEnded()
             return
         }
+
         if !muted {
             InlineVideoPlaybackManager.configureAudioSession()
         }
-        candidateUrls = urls
-        candidateIndex = 0
-        loadCurrentCandidate()
-    }
 
-    private func loadCurrentCandidate() {
-        stopAndCleanup()
-        guard candidateIndex < candidateUrls.count else {
+        let cookie = accountStore.activeAccount?.cookieHeader
+        let alreadyCached = await WeiboLivePhotoCache.shared.cachedFileURL(for: image)
+        let localFileURL: URL?
+        if let cached = alreadyCached {
+            localFileURL = cached
+        } else {
+            onLoadingChanged?(true)
+            localFileURL = await WeiboLivePhotoCache.shared.localVideoURL(for: image, cookie: cookie)
+            onLoadingChanged?(false)
+        }
+
+        guard !Task.isCancelled, isPlaying else {
+            onLoadingChanged?(false)
+            return
+        }
+
+        let item: AVPlayerItem
+        if let localFileURL {
+            let asset = AVURLAsset(url: localFileURL)
+            item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 0.5
+        } else if let remote = candidates.first,
+                  let fallbackItem = InlineVideoPlaybackManager.makePlayerItem(urlString: remote, cookie: cookie) {
+            fallbackItem.preferredForwardBufferDuration = 0.5
+            item = fallbackItem
+        } else {
             onFailed?()
             onEnded()
             return
         }
-        let cookie = accountStore.activeAccount?.cookieHeader
-        guard let item = InlineVideoPlaybackManager.makePlayerItem(
-            urlString: candidateUrls[candidateIndex],
-            cookie: cookie
-        ) else {
-            candidateIndex += 1
-            loadCurrentCandidate()
-            return
-        }
+
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.isMuted = muted
-        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        newPlayer.automaticallyWaitsToMinimizeStalling = false
         newPlayer.actionAtItemEnd = .pause
-        player = newPlayer
-        isFrameVisible = false
 
-        statusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
+        isFrameVisible = false
+        player = newPlayer
+
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { observedItem, _ in
             Task { @MainActor in
+                guard self.player === newPlayer, self.isPlaying else { return }
                 switch observedItem.status {
                 case .readyToPlay:
-                    guard isPlaying else { return }
                     newPlayer.playImmediately(atRate: 1.0)
                 case .failed:
-                    guard isPlaying else { return }
-                    candidateIndex += 1
-                    loadCurrentCandidate()
+                    self.stopAndCleanup()
+                    self.onFailed?()
+                    self.onEnded()
                 default:
                     break
                 }
+            }
+        }
+
+        // Dual safety net: reveal as soon as playback advances past first frame even if layer KVO fired early.
+        timeObserverToken = newPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.04, preferredTimescale: 600),
+            queue: .main
+        ) { time in
+            guard time.seconds > 0.015 else { return }
+            Task { @MainActor in
+                guard self.player === newPlayer, self.isPlaying else { return }
+                self.revealFrameIfPlaying()
             }
         }
 
@@ -207,20 +407,37 @@ struct LivePhotoOverlayPlayer: View {
             queue: .main
         ) { _ in
             Task { @MainActor in
-                withAnimation(.easeOut(duration: 0.16)) {
-                    isFrameVisible = false
+                guard self.player === newPlayer else { return }
+                withAnimation(.easeOut(duration: 0.14)) {
+                    self.isFrameVisible = false
                 }
-                stopAndCleanup()
-                onEnded()
+                self.stopAndCleanup()
+                self.onEnded()
             }
         }
 
-        newPlayer.play()
+        // Yield one runloop tick so LivePhotoLayerView binds newPlayer before starting playback.
+        await Task.yield()
+        guard !Task.isCancelled, self.player === newPlayer, self.isPlaying else { return }
+        newPlayer.playImmediately(atRate: 1.0)
     }
 
+    @MainActor
+    private func revealFrameIfPlaying() {
+        guard isPlaying, player != nil, !isFrameVisible else { return }
+        withAnimation(.easeIn(duration: 0.12)) {
+            isFrameVisible = true
+        }
+    }
+
+    @MainActor
     private func stopAndCleanup() {
         statusObservation?.invalidate()
         statusObservation = nil
+        if let token = timeObserverToken, let p = player {
+            p.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -229,6 +446,111 @@ struct LivePhotoOverlayPlayer: View {
         player?.replaceCurrentItem(with: nil)
         player = nil
         isFrameVisible = false
+    }
+}
+
+// MARK: - Native UIKit Gesture Overlay (Immediate 300ms Long-Press Matching Android)
+
+struct GalleryTouchOverlay: UIViewRepresentable {
+    var longPressDuration: TimeInterval = 0.30
+    let onSingleTap: () -> Void
+    let onDoubleTap: () -> Void
+    let onLongPressBegan: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onSingleTap: onSingleTap,
+            onDoubleTap: onDoubleTap,
+            onLongPressBegan: onLongPressBegan
+        )
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPress.minimumPressDuration = longPressDuration
+        longPress.allowableMovement = 14
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = context.coordinator
+
+        let doubleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleDoubleTap(_:))
+        )
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        doubleTap.delegate = context.coordinator
+
+        let singleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleSingleTap(_:))
+        )
+        singleTap.numberOfTapsRequired = 1
+        singleTap.cancelsTouchesInView = false
+        singleTap.require(toFail: doubleTap)
+        singleTap.require(toFail: longPress)
+        singleTap.delegate = context.coordinator
+
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(singleTap)
+        context.coordinator.longPressRecognizer = longPress
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onSingleTap = onSingleTap
+        context.coordinator.onDoubleTap = onDoubleTap
+        context.coordinator.onLongPressBegan = onLongPressBegan
+        context.coordinator.longPressRecognizer?.minimumPressDuration = longPressDuration
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onSingleTap: () -> Void
+        var onDoubleTap: () -> Void
+        var onLongPressBegan: () -> Void
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+
+        init(
+            onSingleTap: @escaping () -> Void,
+            onDoubleTap: @escaping () -> Void,
+            onLongPressBegan: @escaping () -> Void
+        ) {
+            self.onSingleTap = onSingleTap
+            self.onDoubleTap = onDoubleTap
+            self.onLongPressBegan = onLongPressBegan
+        }
+
+        @objc func handleSingleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            onSingleTap()
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            onDoubleTap()
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            // Fire immediately when press duration threshold is reached (while finger is still down),
+            // matching Android's 300ms long-press behavior.
+            guard gesture.state == .began else { return }
+            onLongPressBegan()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Allow TabView horizontal paging, vertical drag-to-dismiss, and pinch-to-zoom to cooperate smoothly.
+            return true
+        }
     }
 }
 
@@ -255,14 +577,6 @@ enum WeiboMediaSaveError: LocalizedError {
 }
 
 enum WeiboMediaSaver {
-    private static let downloadSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 45
-        config.urlCache = nil
-        return URLSession(configuration: config)
-    }()
-
     static func ensurePhotoAddPermission() async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         return status == .authorized || status == .limited
@@ -354,7 +668,7 @@ enum WeiboMediaSaver {
     }
 
     private static func saveAsNativeLivePhoto(imageData: Data, image: FeedImage, cookie: String?) async -> Bool {
-        guard let videoData = await downloadLivePhotoVideoData(candidates: image.livePhotoPlaybackCandidateUrls, cookie: cookie) else {
+        guard let cachedVideoURL = await WeiboLivePhotoCache.shared.localVideoURL(for: image, cookie: cookie) else {
             return false
         }
 
@@ -369,19 +683,13 @@ enum WeiboMediaSaver {
 
         let assetIdentifier = UUID().uuidString
         let photoURL = tempDir.appendingPathComponent("still.jpg")
-        let rawVideoURL = tempDir.appendingPathComponent("raw.mov")
         let taggedVideoURL = tempDir.appendingPathComponent("live.mov")
 
         guard writeTaggedStillImage(data: imageData, to: photoURL, assetIdentifier: assetIdentifier) else {
             return false
         }
-        do {
-            try videoData.write(to: rawVideoURL, options: .atomic)
-        } catch {
-            return false
-        }
 
-        guard await writeTaggedLiveVideo(from: rawVideoURL, to: taggedVideoURL, assetIdentifier: assetIdentifier) else {
+        guard await writeTaggedLiveVideo(from: cachedVideoURL, to: taggedVideoURL, assetIdentifier: assetIdentifier) else {
             return false
         }
 
@@ -400,26 +708,6 @@ enum WeiboMediaSaver {
         } catch {
             return false
         }
-    }
-
-    private static func downloadLivePhotoVideoData(candidates: [String], cookie: String?) async -> Data? {
-        for rawUrl in candidates {
-            guard let url = URL(string: rawUrl) else { continue }
-            var request = URLRequest(url: url)
-            request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
-            request.setValue(WeiboClient.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-            request.setValue("*/*", forHTTPHeaderField: "Accept")
-            if let cookie, !cookie.isEmpty {
-                request.setValue(cookie, forHTTPHeaderField: "Cookie")
-            }
-            if let (data, response) = try? await downloadSession.data(for: request),
-               let http = response as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               data.count > 1024 {
-                return data
-            }
-        }
-        return nil
     }
 
     private static func writeTaggedStillImage(data: Data, to destinationURL: URL, assetIdentifier: String) -> Bool {

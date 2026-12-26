@@ -135,6 +135,9 @@ final class WeiboImageLoader: @unchecked Sendable {
         memoryCache.removeAllObjects()
         try? FileManager.default.removeItem(at: diskDirectory)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        Task {
+            await WeiboLivePhotoCache.shared.clearAll()
+        }
     }
 
     private func cacheInMemory(_ image: UIImage, forKey key: NSString) {
