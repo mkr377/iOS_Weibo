@@ -99,7 +99,7 @@ final class InlineVideoPlaybackManager {
 
 private enum VideoBlackBarResult {
     case inconclusive
-    case none
+    case noBars
     case croppedAspect(CGFloat)
 }
 
@@ -112,10 +112,10 @@ private enum VideoBlackBarDetector {
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
-        guard width >= 64, height >= 64 else { return .none }
+        guard width >= 64, height >= 64 else { return .noBars }
 
         let rawAspect = CGFloat(width) / CGFloat(height)
-        guard rawAspect > 1.05 else { return .none }
+        guard rawAspect > 1.05 else { return .noBars }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
             return .inconclusive
@@ -189,7 +189,7 @@ private enum VideoBlackBarDetector {
               abs(leftFrac - rightFrac) <= 0.07,
               contentFrac >= 0.24,
               contentFrac <= 0.84 else {
-            return .none
+            return .noBars
         }
 
         // Verify that the detected border strips are genuinely dark while the center carries real visual content.
@@ -225,10 +225,10 @@ private enum VideoBlackBarDetector {
         if avgCenterLuma < 26 {
             return .inconclusive
         }
-        guard avgBorderLuma <= 18 else { return .none }
+        guard avgBorderLuma <= 18 else { return .noBars }
 
         let effectiveAspect = rawAspect * contentFrac
-        guard effectiveAspect > 0.30, effectiveAspect < 1.15 else { return .none }
+        guard effectiveAspect > 0.30, effectiveAspect < 1.15 else { return .noBars }
         return .croppedAspect(effectiveAspect)
     }
 }
@@ -785,7 +785,7 @@ struct InlineVideoPlayerCard: View {
                     // Only probe encoded horizontal pillarboxes when the displayed video itself is landscape.
                     // Native portrait videos (including 90/270-degree rotated tracks) already resize cleanly
                     // via measuredVideoSize without pixel scanning.
-                    guard self.rawVideoAspectRatio > 1.05 else { return .none }
+                    guard self.rawVideoAspectRatio > 1.05 else { return .noBars }
                     let currentItemTime = item.currentTime()
                     guard currentItemTime.isValid, !currentItemTime.isIndefinite else {
                         return .inconclusive
@@ -797,7 +797,7 @@ struct InlineVideoPlayerCard: View {
                     let bufW = CGFloat(CVPixelBufferGetWidth(buffer))
                     let bufH = CGFloat(CVPixelBufferGetHeight(buffer))
                     guard bufW > 1, bufH > 1, abs((bufW / bufH) - self.rawVideoAspectRatio) < 0.18 else {
-                        return .none
+                        return .noBars
                     }
                     return VideoBlackBarDetector.detectHorizontalPillarbox(in: buffer)
                 }
@@ -805,7 +805,7 @@ struct InlineVideoPlayerCard: View {
                 switch outcome {
                 case .inconclusive:
                     continue
-                case .none:
+                case .noBars:
                     await MainActor.run {
                         item.remove(output)
                         if self.videoOutput === output { self.videoOutput = nil }
@@ -860,7 +860,7 @@ struct InlineVideoPlayerCard: View {
         }
 
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelBufferPixelFormatType_32BGRA)
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
         ])
         if detectedContentAspect == nil {
             item.add(output)
