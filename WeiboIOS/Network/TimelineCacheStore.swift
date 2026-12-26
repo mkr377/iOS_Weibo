@@ -89,7 +89,7 @@ final class TimelineCacheStore {
     private func fileURL(uid: String, selection: TimelineSelection) -> URL {
         let safeUid = sanitizeKey(uid)
         let safeSel = sanitizeKey(selection.cacheKey)
-        return directory.appendingPathComponent("tl_\(safeUid)_\(safeSel).json")
+        return directory.appendingPathComponent("tl_v2_\(safeUid)_\(safeSel).json")
     }
 
     private func sanitizeKey(_ raw: String) -> String {

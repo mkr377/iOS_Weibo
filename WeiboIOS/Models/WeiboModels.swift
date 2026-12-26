@@ -290,13 +290,16 @@ struct FeedImage: Identifiable, Codable, Hashable, Sendable {
     }
 
     func displayUrl(for quality: FeedThumbnailQuality, isSingleImage: Bool = false) -> String {
+        let primary = largeUrl.isEmpty ? thumbnailUrl : largeUrl
+        if type == "dynamic-cover" || primary.hasPrefix("weibo-cover://") {
+            return primary
+        }
         switch quality {
         case .high:
-            return largeUrl.isEmpty ? thumbnailUrl : largeUrl
+            return primary
         case .standard:
-            let base = largeUrl.isEmpty ? thumbnailUrl : largeUrl
             let targetVariant = isSingleImage ? "mw1024" : "mw690"
-            return Self.withSinaimgVariant(base, variant: targetVariant)
+            return Self.withSinaimgVariant(primary, variant: targetVariant)
         case .saver:
             let base = thumbnailUrl.isEmpty ? largeUrl : thumbnailUrl
             return Self.upgradeUltraLowRes(base)
@@ -304,6 +307,10 @@ struct FeedImage: Identifiable, Codable, Hashable, Sendable {
     }
 
     func fallbackDisplayUrl(for quality: FeedThumbnailQuality) -> String {
+        let primary = largeUrl.isEmpty ? thumbnailUrl : largeUrl
+        if type == "dynamic-cover" || primary.hasPrefix("weibo-cover://") {
+            return primary
+        }
         switch quality {
         case .high:
             return thumbnailUrl.isEmpty ? largeUrl : thumbnailUrl
@@ -314,8 +321,18 @@ struct FeedImage: Identifiable, Codable, Hashable, Sendable {
         }
     }
 
+    private static func supportsSinaimgVariantRewrite(_ url: String) -> Bool {
+        guard !url.hasPrefix("weibo-cover://"),
+              let host = URL(string: url)?.host?.lowercased() else {
+            return false
+        }
+        // Only standard photo CDN hosts (wx/ww/ws/tva/tvax) serve /mw690 and /mw1024 variants.
+        // Static poster hosts like d.sinaimg.cn / n.sinaimg.cn / h5.sinaimg.cn return 404 if rewritten.
+        return host.range(of: #"^(?:wx|ww|ws|tvax|tva)\d*\.sinaimg\.cn$"#, options: .regularExpression) != nil
+    }
+
     static func withSinaimgVariant(_ url: String, variant: String) -> String {
-        guard url.localizedCaseInsensitiveContains("sinaimg.cn") else { return url }
+        guard supportsSinaimgVariantRewrite(url) else { return url }
         let pattern = #"/(?:large|mw2000|woriginal|original|bmiddle|orj360|orj480|orj960|mw690|mw1024|thumbnail|thumb(?:180|300|150)?|small|wap360)/"#
         return url.replacingOccurrences(
             of: pattern,
@@ -325,7 +342,7 @@ struct FeedImage: Identifiable, Codable, Hashable, Sendable {
     }
 
     private static func upgradeUltraLowRes(_ url: String) -> String {
-        guard url.localizedCaseInsensitiveContains("sinaimg.cn") else { return url }
+        guard supportsSinaimgVariantRewrite(url) else { return url }
         let lowPattern = #"/(?:orj360|thumbnail|thumb(?:180|300|150)?|small|wap360)/"#
         return url.replacingOccurrences(
             of: lowPattern,

@@ -9,14 +9,10 @@ final class WeiboImageLoader: @unchecked Sendable {
     static let dynamicCoverPrefix = "weibo-cover://compose?"
 
     static func makeDynamicCoverRequest(background: String, foreground: String) -> String {
-        var comps = URLComponents()
-        comps.scheme = "weibo-cover"
-        comps.host = "compose"
-        comps.queryItems = [
-            URLQueryItem(name: "background", value: background),
-            URLQueryItem(name: "foreground", value: foreground),
-        ]
-        return comps.string ?? "\(dynamicCoverPrefix)background=\(background)&foreground=\(foreground)"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedBg = background.addingPercentEncoding(withAllowedCharacters: allowed) ?? background
+        let encodedFg = foreground.addingPercentEncoding(withAllowedCharacters: allowed) ?? foreground
+        return "\(dynamicCoverPrefix)background=\(encodedBg)&foreground=\(encodedFg)"
     }
 
     static func parseDynamicCoverLayers(from urlString: String) -> (background: String, foreground: String)? {
@@ -171,12 +167,19 @@ final class WeiboImageLoader: @unchecked Sendable {
     private func composeDynamicCoverData(backgroundUrl: String, foregroundUrl: String) async -> Data? {
         async let bgTask = fetchSimpleRemoteImage(from: backgroundUrl)
         async let fgTask = fetchSimpleRemoteImage(from: foregroundUrl)
-        guard let background = await bgTask, let foreground = await fgTask else {
+        let background = await bgTask
+        let foreground = await fgTask
+        guard let baseImage = background ?? foreground else {
             return nil
+        }
+        guard let background, let foreground else {
+            return baseImage.pngData() ?? baseImage.jpegData(compressionQuality: 0.94)
         }
         let maxSide: CGFloat = 2048
         var canvasSize = background.size
-        guard canvasSize.width > 1, canvasSize.height > 1 else { return nil }
+        guard canvasSize.width > 1, canvasSize.height > 1 else {
+            return foreground.pngData() ?? foreground.jpegData(compressionQuality: 0.94)
+        }
         let longest = max(canvasSize.width, canvasSize.height)
         if longest > maxSide {
             let ratio = maxSide / longest
@@ -197,17 +200,24 @@ final class WeiboImageLoader: @unchecked Sendable {
     }
 
     private func fetchSimpleRemoteImage(from urlString: String) async -> UIImage? {
-        guard let url = URL(string: urlString) else { return nil }
-        var request = URLRequest(url: url)
-        request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
-        request.setValue(WeiboClient.desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            return nil
+        var candidates: [String] = [urlString]
+        if urlString.lowercased().hasPrefix("http://") {
+            candidates.insert("https://" + urlString.dropFirst(7), at: 0)
         }
-        return UIImage(data: data)
+        for candidate in candidates {
+            guard let url = URL(string: candidate) else { continue }
+            var request = URLRequest(url: url)
+            request.setValue("https://weibo.com/", forHTTPHeaderField: "Referer")
+            request.setValue(WeiboClient.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            if let (data, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+        return nil
     }
 
     func diskCacheSizeBytes() -> Int64 {

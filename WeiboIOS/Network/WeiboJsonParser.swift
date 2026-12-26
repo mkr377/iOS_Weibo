@@ -618,8 +618,8 @@ enum WeiboJsonParser {
         let images: [FeedImage]
         if !parsedImages.isEmpty {
             images = parsedImages
-        } else if !mediaBelongsToRetweeted && medias.isEmpty, let dynamicCover = parseDynamicCover(from: status) {
-            images = [dynamicCover]
+        } else if !mediaBelongsToRetweeted && medias.isEmpty {
+            images = parseDynamicCovers(from: status)
         } else {
             images = []
         }
@@ -846,7 +846,7 @@ enum WeiboJsonParser {
     }
 
     private static func hasDynamicCoverPageInfo(_ status: [String: Any]) -> Bool {
-        parseDynamicCover(from: status) != nil
+        !parseDynamicCovers(from: status).isEmpty
     }
 
     private static func mergeRetweetedUrlStruct(
@@ -897,58 +897,148 @@ enum WeiboJsonParser {
         return normalized
     }
 
-    /// Parses celebrity/activity dynamic cover cards (e.g. `card_type == 107` or `card_info.page_info.pic_info`),
-    /// matching Android's `WeiboJsonParser.parseDynamicCover` + `DynamicCoverImage` two-layer compositing.
-    private static func parseDynamicCover(from status: [String: Any]) -> FeedImage? {
-        guard let page = status["page_info"] as? [String: Any] else { return nil }
-        let objectType = stringValue(page["object_type"])?.lowercased() ?? ""
-        if objectType == "video" || objectType == "live" || objectType == "audio" {
+    private static func isLikelySmallCardIcon(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        let iconTokens = [
+            "timeline_card_small",
+            "card_default",
+            "default_icon",
+            "icon_default",
+            "/icons/",
+            "favicon",
+            ".ico",
+            "link_default",
+            "web_default",
+        ]
+        return iconTokens.contains { lower.contains($0) }
+    }
+
+    private static func extractNonIconRemoteHttpUrl(_ raw: Any?) -> String? {
+        guard let url = extractRemoteHttpUrl(raw), !isLikelySmallCardIcon(url) else {
             return nil
+        }
+        return url
+    }
+
+    private static func looksLikeDynamicStatus(_ status: [String: Any], page: [String: Any]) -> Bool {
+        let pageId = (stringValue(page["page_id"]) ?? "").lowercased()
+        if pageId.contains("dynamic")
+            || pageId.hasPrefix("232912")
+            || pageId.hasPrefix("232913")
+            || pageId.hasPrefix("231522") {
+            return true
+        }
+        let textSignals = [
+            stringValue(page["page_title"]),
+            stringValue(page["content1"]),
+            stringValue(page["tips"]),
+            stringValue(page["type_icon"]),
+        ].compactMap { $0 }
+        for signal in textSignals {
+            if signal.contains("动态") || signal.contains("生日") || signal.contains("行程") {
+                return true
+            }
+        }
+        if let urlStruct = status["url_struct"] as? [[String: Any]] {
+            for entity in urlStruct {
+                let title = stringValue(entity["url_title"]) ?? ""
+                let entityPageId = (stringValue(entity["page_id"]) ?? "").lowercased()
+                if title.contains("动态") || title.contains("生日") || entityPageId.contains("dynamic") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func parseDynamicCover(fromPage page: [String: Any], status: [String: Any], allowFallbackWithoutCardInfo: Bool) -> [FeedImage] {
+        let objectType = stringValue(page["object_type"])?.lowercased() ?? ""
+        if objectType == "live" || objectType == "audio" {
+            return []
+        }
+
+        // 1. Multi-card dynamic gallery inside page_info.cards
+        if let cards = page["cards"] as? [[String: Any]], !cards.isEmpty {
+            var cardImages: [FeedImage] = []
+            for (idx, subCard) in cards.enumerated() {
+                let subCardInfo = subCard["card_info"] as? [String: Any]
+                let url = extractNonIconRemoteHttpUrl(subCard["page_pic"])
+                    ?? extractNonIconRemoteHttpUrl(subCard["pic"])
+                    ?? extractNonIconRemoteHttpUrl(subCard["pic_url"])
+                    ?? extractNonIconRemoteHttpUrl(subCardInfo?["pic_url"])
+                    ?? extractNonIconRemoteHttpUrl((subCard["pic_info"] as? [String: Any])?["pic_big"])
+                if let url {
+                    let subPageId = stringValue(subCard["page_id"]) ?? "\(idx)"
+                    cardImages.append(FeedImage(
+                        id: "dynamic-card:\(subPageId):\(idx)",
+                        thumbnailUrl: url,
+                        largeUrl: url,
+                        livePhotoVideoUrl: nil,
+                        width: intValue((subCard["page_pic"] as? [String: Any])?["width"]),
+                        height: intValue((subCard["page_pic"] as? [String: Any])?["height"]),
+                        type: "dynamic-cover"
+                    ))
+                }
+            }
+            if !cardImages.isEmpty {
+                return mergeDuplicateFeedImages(cardImages)
+            }
         }
 
         let card = page["card_info"] as? [String: Any]
         let cardType = stringValue(card?["card_type"]) ?? ""
-        let subType = stringValue(card?["sub_type"]) ?? ""
         let nestedPage = card?["page_info"] as? [String: Any]
-        let picture = (nestedPage?["pic_info"] as? [String: Any]) ?? (page["pic_info"] as? [String: Any])
+        let picture = (nestedPage?["pic_info"] as? [String: Any])
+            ?? (card?["pic_info"] as? [String: Any])
+            ?? (page["pic_info"] as? [String: Any])
+        let mediaBigPic = ((page["media_info"] as? [String: Any])?["big_pic_info"] as? [String: Any])?["pic_big"] as? [String: Any]
+        let isDynamicCard = looksLikeDynamicStatus(status, page: page)
 
-        if card == nil && picture == nil {
-            return nil
+        let qualifies: Bool
+        if card != nil {
+            qualifies = (cardType == "107") || (picture != nil) || isDynamicCard
+        } else if picture != nil {
+            qualifies = true
+        } else if allowFallbackWithoutCardInfo && isDynamicCard {
+            qualifies = true
+        } else {
+            qualifies = false
         }
-        if let card, cardType != "107" && picture == nil {
-            // Also check if card_info itself holds a large poster pic_url for star/activity cards
-            let hasPosterInfo = (card["pic_info"] as? [String: Any]) != nil
-            if !hasPosterInfo {
-                return nil
-            }
-        }
+        guard qualifies else { return [] }
 
-        let effectivePicture = picture ?? (card?["pic_info"] as? [String: Any])
-        let picBig = effectivePicture?["pic_big"] as? [String: Any]
-        let picMiddle = effectivePicture?["pic_middle"] as? [String: Any]
-        let sizeDict = picBig ?? picMiddle ?? (page["page_pic"] as? [String: Any])
+        let picBig = (picture?["pic_big"] as? [String: Any]) ?? mediaBigPic
+        let picMiddle = picture?["pic_middle"] as? [String: Any]
+        let picLarge = picture?["large"] as? [String: Any]
+        let sizeDict = picBig ?? picLarge ?? picMiddle ?? (page["page_pic"] as? [String: Any])
 
         let resolvedUrl: String?
-        if let directPagePic = extractRemoteHttpUrl(page["page_pic"]) {
+        if let directPagePic = extractNonIconRemoteHttpUrl(page["page_pic"]) {
             resolvedUrl = directPagePic
         } else {
-            let background = extractRemoteHttpUrl(picBig?["url"])
-                ?? extractRemoteHttpUrl(picMiddle?["url"])
-            let foreground = extractRemoteHttpUrl(card?["pic_url"])
-            if let bg = background, let fg = foreground {
+            let background = extractNonIconRemoteHttpUrl(picBig?["url"])
+                ?? extractNonIconRemoteHttpUrl(picLarge?["url"])
+                ?? extractNonIconRemoteHttpUrl(picMiddle?["url"])
+                ?? extractNonIconRemoteHttpUrl(card?["background_pic"])
+                ?? extractNonIconRemoteHttpUrl(nestedPage?["page_pic"])
+            let foreground = extractNonIconRemoteHttpUrl(card?["pic_url"])
+                ?? extractNonIconRemoteHttpUrl(card?["page_pic"])
+                ?? extractNonIconRemoteHttpUrl(card?["pic"])
+                ?? extractNonIconRemoteHttpUrl(card?["cover_url"])
+            if let bg = background, let fg = foreground, bg != fg {
                 resolvedUrl = WeiboImageLoader.makeDynamicCoverRequest(background: bg, foreground: fg)
-            } else if let fg = foreground, cardType == "107" && (subType == "0" || subType.isEmpty) {
+            } else if let fg = foreground, (cardType == "107" || isDynamicCard || background == nil) {
                 resolvedUrl = fg
             } else if let bg = background {
                 resolvedUrl = bg
             } else {
-                resolvedUrl = nil
+                resolvedUrl = extractNonIconRemoteHttpUrl(page["pic"])
+                    ?? extractNonIconRemoteHttpUrl(page["pic_url"])
             }
         }
 
-        guard let finalUrl = resolvedUrl, !finalUrl.isEmpty else { return nil }
+        guard let finalUrl = resolvedUrl, !finalUrl.isEmpty else { return [] }
         let pageId = stringValue(page["page_id"]) ?? stringValue(status["idstr"]) ?? stringValue(status["id"]) ?? UUID().uuidString
-        return FeedImage(
+        return [FeedImage(
             id: "dynamic-cover:\(pageId)",
             thumbnailUrl: finalUrl,
             largeUrl: finalUrl,
@@ -956,29 +1046,55 @@ enum WeiboJsonParser {
             width: intValue(sizeDict?["width"]),
             height: intValue(sizeDict?["height"]),
             type: "dynamic-cover"
-        )
+        )]
     }
 
-    private static func parseImagesFromUrlStruct(from status: [String: Any]) -> [FeedImage] {
+    /// Parses celebrity/activity dynamic cover cards from `page_info` (including two-layer compositing,
+    /// `card_type == 107`, `page_info.cards`, dynamic `page_pic`, and `url_struct`-embedded `page_info`).
+    private static func parseDynamicCovers(from status: [String: Any]) -> [FeedImage] {
+        if let page = status["page_info"] as? [String: Any] {
+            let fromMain = parseDynamicCover(fromPage: page, status: status, allowFallbackWithoutCardInfo: true)
+            if !fromMain.isEmpty {
+                return fromMain
+            }
+        }
+        if let urlStruct = status["url_struct"] as? [[String: Any]] {
+            for entity in urlStruct {
+                if let embeddedPage = entity["page_info"] as? [String: Any] {
+                    let fromEmbedded = parseDynamicCover(fromPage: embeddedPage, status: status, allowFallbackWithoutCardInfo: true)
+                    if !fromEmbedded.isEmpty {
+                        return fromEmbedded
+                    }
+                }
+            }
+        }
+        return []
+    }
+
+    private static func parseImagesFromUrlStruct(from status: [String: Any], fallbackWhenNoDirectPics: Bool) -> [FeedImage] {
         guard let urlStruct = status["url_struct"] as? [[String: Any]], !urlStruct.isEmpty else {
             return []
         }
-        let sourceText = stringValue(status["text_raw"])
-            ?? stringValue(status["raw_text"])
-            ?? stringValue(status["text"])
-            ?? ""
+        let sourceText = [
+            stringValue(status["text_raw"]),
+            stringValue(status["raw_text"]),
+            stringValue(status["text"]),
+        ].compactMap { $0 }.joined(separator: "\n")
         var result: [FeedImage] = []
         for entity in urlStruct {
-            guard let picInfos = entity["pic_infos"] as? [String: [String: Any]], !picInfos.isEmpty else {
+            guard let rawPicInfos = entity["pic_infos"] as? [String: Any], !rawPicInfos.isEmpty else {
                 continue
             }
-            let picIds = (entity["pic_ids"] as? [String]) ?? Array(picInfos.keys)
+            let parsedIds = (entity["pic_ids"] as? [Any])?.compactMap(stringValue) ?? []
+            let picIds = parsedIds.isEmpty ? Array(rawPicInfos.keys) : parsedIds
             guard !picIds.isEmpty else { continue }
-            if let shortUrl = stringValue(entity["short_url"]), !shortUrl.isEmpty, !sourceText.isEmpty, !sourceText.contains(shortUrl) {
+            if !fallbackWhenNoDirectPics,
+               let shortUrl = stringValue(entity["short_url"]), !shortUrl.isEmpty,
+               !sourceText.isEmpty, !sourceText.contains(shortUrl) {
                 continue
             }
             for pid in picIds {
-                guard let info = picInfos[pid],
+                guard let info = rawPicInfos[pid] as? [String: Any],
                       let img = feedImage(fromPicInfo: info, pid: pid) else {
                     continue
                 }
@@ -994,8 +1110,8 @@ enum WeiboJsonParser {
         }
         var shortUrls: Set<String> = []
         for entity in urlStruct {
-            guard let picInfos = entity["pic_infos"] as? [String: [String: Any]], !picInfos.isEmpty,
-                  let picIds = entity["pic_ids"] as? [String], !picIds.isEmpty,
+            guard let rawPicInfos = entity["pic_infos"] as? [String: Any], !rawPicInfos.isEmpty,
+                  let rawPicIds = entity["pic_ids"] as? [Any], !rawPicIds.isEmpty,
                   let shortUrl = stringValue(entity["short_url"]), !shortUrl.isEmpty else {
                 continue
             }
@@ -1006,11 +1122,12 @@ enum WeiboJsonParser {
 
     private static func parseImages(from status: [String: Any]) -> [FeedImage] {
         var fromStatus: [FeedImage] = []
-        // Desktop AJAX pic_infos
-        if let picInfos = status["pic_infos"] as? [String: [String: Any]] {
-            let picIds = (status["pic_ids"] as? [String]) ?? Array(picInfos.keys)
+        // Desktop AJAX pic_infos (tolerant dictionary/array decoding)
+        if let rawPicInfos = status["pic_infos"] as? [String: Any] {
+            let parsedIds = (status["pic_ids"] as? [Any])?.compactMap(stringValue) ?? []
+            let picIds = parsedIds.isEmpty ? Array(rawPicInfos.keys) : parsedIds
             for pid in picIds {
-                guard let info = picInfos[pid],
+                guard let info = rawPicInfos[pid] as? [String: Any],
                       let img = feedImage(fromPicInfo: info, pid: pid) else {
                     continue
                 }
@@ -1021,7 +1138,10 @@ enum WeiboJsonParser {
         // Mixed media images (often carry Live Photo video metadata alongside pic_infos)
         let fromMixMedia = parseMixMediaImages(from: status)
         // Images embedded in url_struct entities (e.g. "查看图片" or inline photo cards)
-        let fromUrlStruct = parseImagesFromUrlStruct(from: status)
+        let fromUrlStruct = parseImagesFromUrlStruct(
+            from: status,
+            fallbackWhenNoDirectPics: fromStatus.isEmpty && fromMixMedia.isEmpty
+        )
         let combined = fromMixMedia.isEmpty
             ? (fromStatus + fromUrlStruct)
             : (fromMixMedia + fromStatus + fromUrlStruct)
