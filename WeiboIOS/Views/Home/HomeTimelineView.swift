@@ -356,13 +356,19 @@ struct HomeTimelineView: View {
 
         // Preserve any already-expanded long-text body when refreshing the same status
         var existingById: [String: FeedItem] = [:]
+        var existingByStatusId: [String: FeedItem] = [:]
         existingById.reserveCapacity(existing.count)
+        existingByStatusId.reserveCapacity(existing.count)
         for old in existing {
             existingById[old.id] = old
+            if !old.statusId.isEmpty {
+                existingByStatusId[old.statusId] = old
+            }
         }
 
         let upgradedIncoming: [FeedItem] = incoming.map { fresh in
-            if let old = existingById[fresh.id],
+            let matchedOld = existingById[fresh.id] ?? (!fresh.statusId.isEmpty ? existingByStatusId[fresh.statusId] : nil)
+            if let old = matchedOld,
                (fresh.requiresLongTextFetch || fresh.isLongText),
                !old.requiresLongTextFetch, !old.isLongText, !old.text.isEmpty,
                fresh.editCount <= old.editCount {
@@ -371,24 +377,68 @@ struct HomeTimelineView: View {
             return fresh
         }
 
+        // For non-chronological feeds (Hot / Favorites / Liked), replace with the refreshed first page
+        // so deleted / unfavorited / unliked items never linger behind.
+        if !chronological {
+            var seen: Set<String> = []
+            return upgradedIncoming.filter { seen.insert($0.id).inserted }
+        }
+
+        var incomingIds: Set<String> = []
+        var incomingStatusIds: Set<String> = []
+        var incomingOldestKey: Int64?
+        for item in upgradedIncoming {
+            incomingIds.insert(item.id)
+            if !item.statusId.isEmpty {
+                incomingStatusIds.insert(item.statusId)
+            }
+            if !item.isPinned {
+                let key = TimeUtils.feedItemSortKey(item)
+                if key > 0 {
+                    incomingOldestKey = incomingOldestKey.map { min($0, key) } ?? key
+                }
+            }
+        }
+
+        let lastOverlappingExistingIndex = existing.lastIndex { old in
+            incomingIds.contains(old.id) || (!old.statusId.isEmpty && incomingStatusIds.contains(old.statusId))
+        }
+
         var seen: Set<String> = []
+        var seenStatusIds: Set<String> = []
         var merged: [FeedItem] = []
         merged.reserveCapacity(upgradedIncoming.count + existing.count)
 
         for item in upgradedIncoming {
-            if seen.insert(item.id).inserted {
+            let insertedId = seen.insert(item.id).inserted
+            let insertedStatus = item.statusId.isEmpty || seenStatusIds.insert(item.statusId).inserted
+            if insertedId && insertedStatus {
                 merged.append(item)
             }
         }
-        for old in existing {
+
+        // Keep only older paginated history strictly below the refreshed window; drop posts that
+        // fell within the refreshed window (or old pins) yet disappeared from the server response.
+        for (idx, old) in existing.enumerated() {
+            if seen.contains(old.id) || (!old.statusId.isEmpty && seenStatusIds.contains(old.statusId)) {
+                continue
+            }
+            if old.isPinned {
+                continue
+            }
+            let oldKey = TimeUtils.feedItemSortKey(old)
+            if let floorKey = incomingOldestKey, oldKey > 0 {
+                guard oldKey < floorKey else { continue }
+            } else if let overlapIdx = lastOverlappingExistingIndex {
+                guard idx > overlapIdx else { continue }
+            }
             if seen.insert(old.id).inserted {
+                if !old.statusId.isEmpty { seenStatusIds.insert(old.statusId) }
                 merged.append(old)
             }
         }
 
-        if chronological {
-            merged = TimeUtils.sortFeedTimelineItems(merged)
-        }
+        merged = TimeUtils.sortFeedTimelineItems(merged)
         // Keep memory bounded while retaining reasonable history across refreshes
         if merged.count > 160 {
             merged = Array(merged.prefix(160))
