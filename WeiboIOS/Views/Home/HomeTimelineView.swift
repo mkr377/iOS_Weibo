@@ -26,6 +26,7 @@ struct HomeTimelineView: View {
 
     @State private var navPath: [AppRoute] = []
     @State private var composeTarget: ComposeMode?
+    @State private var pendingDeleteItem: FeedItem?
 
     private var navActions: TabNavigationActions {
         TabNavigationActions(
@@ -72,6 +73,22 @@ struct HomeTimelineView: View {
                     coordinator.showToast("发送成功")
                     Task { await runCancellationSafeRefresh(showToast: false) }
                 }
+            }
+            .alert(
+                "删除微博",
+                isPresented: Binding(
+                    get: { pendingDeleteItem != nil },
+                    set: { if !$0 { pendingDeleteItem = nil } }
+                )
+            ) {
+                Button("取消", role: .cancel) { pendingDeleteItem = nil }
+                Button("删除", role: .destructive) {
+                    guard let target = pendingDeleteItem else { return }
+                    pendingDeleteItem = nil
+                    Task { await deleteStatus(target) }
+                }
+            } message: {
+                Text("确定要删除这条微博吗？删除后无法恢复。")
             }
             .task(id: "\(coordinator.timelineSelection.cacheKey)-\(accountStore.activeUid ?? "")-\(accountStore.sessionEpoch)") {
                 await loadChannelFromCacheThenRefresh()
@@ -182,7 +199,7 @@ struct HomeTimelineView: View {
                                     },
                                     onLongPressRepost: { target in composeTarget = .repost(target) },
                                     onFavorite: { target in Task { await toggleFavorite(target) } },
-                                    onDelete: { target in Task { await deleteStatus(target) } },
+                                    onDelete: { target in pendingDeleteItem = target },
                                     onCopyText: { msg in coordinator.showToast(msg) }
                                 )
                                 .onAppear {
@@ -500,9 +517,13 @@ struct HomeTimelineView: View {
     }
 
     private func deleteStatus(_ item: FeedItem) async {
+        let deleteId = (!item.id.isEmpty && item.id != "0") ? item.id : item.statusId
+        guard !deleteId.isEmpty else { return }
         do {
-            try await holder.client.deleteStatus(statusId: item.id)
-            items.removeAll { $0.id == item.id }
+            try await holder.client.deleteStatus(statusId: deleteId)
+            InlineVideoPlaybackManager.shared.stopAll()
+            items.removeAll { $0.id == item.id || (!item.statusId.isEmpty && $0.statusId == item.statusId) }
+            coordinator.profileRefreshTrigger += 1
             coordinator.showToast("已删除微博")
         } catch {
             coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "删除失败"))

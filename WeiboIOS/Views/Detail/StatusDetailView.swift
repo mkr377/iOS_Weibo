@@ -36,6 +36,7 @@ struct StatusDetailView: View {
     @State private var isLoadingLikes = false
 
     @State private var composeMode: ComposeMode?
+    @State private var showDeleteConfirm = false
 
     init(initialItem: FeedItem) {
         self.initialItem = initialItem
@@ -120,6 +121,14 @@ struct StatusDetailView: View {
         .task {
             await loadAll()
         }
+        .alert("删除微博", isPresented: $showDeleteConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                Task { await deleteCurrentStatus() }
+            }
+        } message: {
+            Text("确定要删除这条微博吗？删除后无法恢复。")
+        }
     }
 
     // MARK: - Sticky Author Header
@@ -182,6 +191,14 @@ struct StatusDetailView: View {
                     }
                     Link(destination: url) {
                         Label("在浏览器中打开", systemImage: "safari")
+                    }
+                }
+                if !item.authorId.isEmpty && item.authorId == accountStore.activeUid {
+                    Divider()
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: {
+                        Label("删除微博", systemImage: "trash")
                     }
                 }
             } label: {
@@ -523,6 +540,21 @@ struct StatusDetailView: View {
         } catch {
             item.favorited = !next
             coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "操作失败"))
+        }
+    }
+
+    private func deleteCurrentStatus() async {
+        let deleteId = (!item.id.isEmpty && item.id != "0") ? item.id : item.statusId
+        guard !deleteId.isEmpty else { return }
+        do {
+            try await holder.client.deleteStatus(statusId: deleteId)
+            InlineVideoPlaybackManager.shared.stopAll()
+            coordinator.homeRefreshTrigger += 1
+            coordinator.profileRefreshTrigger += 1
+            coordinator.showToast("已删除微博")
+            tabNavigation.pop()
+        } catch {
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "删除失败，请稍后重试"))
         }
     }
 }

@@ -29,6 +29,7 @@ struct SearchView: View {
     @State private var isLoadingMore = false
 
     @State private var navPath: [AppRoute] = []
+    @State private var pendingDeleteItem: FeedItem?
     @FocusState private var isFieldFocused: Bool
 
     private var navActions: TabNavigationActions {
@@ -117,6 +118,22 @@ struct SearchView: View {
         .onChange(of: accountStore.sessionEpoch) { _, _ in
             navPath = []
             coordinator.setNavigationDepth(0, for: .search)
+        }
+        .alert(
+            "删除微博",
+            isPresented: Binding(
+                get: { pendingDeleteItem != nil },
+                set: { if !$0 { pendingDeleteItem = nil } }
+            )
+        ) {
+            Button("取消", role: .cancel) { pendingDeleteItem = nil }
+            Button("删除", role: .destructive) {
+                guard let target = pendingDeleteItem else { return }
+                pendingDeleteItem = nil
+                Task { await deleteStatus(target) }
+            }
+        } message: {
+            Text("确定要删除这条微博吗？删除后无法恢复。")
         }
     }
 
@@ -398,7 +415,9 @@ struct SearchView: View {
                                     onTapTopic: { topic in
                                         query = topic
                                         Task { await submitSearch() }
-                                    }
+                                    },
+                                    onDelete: { target in pendingDeleteItem = target },
+                                    onCopyText: { msg in coordinator.showToast(msg) }
                                 )
                                 .onAppear {
                                     if item.id == resultPosts.last?.id {
@@ -649,6 +668,21 @@ struct SearchView: View {
             resultNextPage = added.isEmpty ? nil : page.nextCursor.flatMap(Int.init)
         }
         isLoadingMore = false
+    }
+
+    private func deleteStatus(_ target: FeedItem) async {
+        let deleteId = (!target.id.isEmpty && target.id != "0") ? target.id : target.statusId
+        guard !deleteId.isEmpty else { return }
+        do {
+            try await holder.client.deleteStatus(statusId: deleteId)
+            InlineVideoPlaybackManager.shared.stopAll()
+            resultPosts.removeAll { $0.id == target.id || (!target.statusId.isEmpty && $0.statusId == target.statusId) }
+            coordinator.homeRefreshTrigger += 1
+            coordinator.profileRefreshTrigger += 1
+            coordinator.showToast("已删除微博")
+        } catch {
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "删除失败，请稍后重试"))
+        }
     }
 
     private func badgeColor(_ label: String) -> Color {

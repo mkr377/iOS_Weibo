@@ -54,6 +54,8 @@ struct ProfileView: View {
     @State private var userSearchQuery = ""
     @State private var userSearchResults: [FeedItem] = []
     @State private var isSearchingUserPosts = false
+    @State private var pendingDeleteItem: FeedItem?
+    @State private var composeTarget: ComposeMode?
 
     @State private var coverBoundsCollector = GalleryBoundsCollector(cornerRadius: 0)
     @State private var avatarBoundsCollector = GalleryBoundsCollector(cornerRadius: 40)
@@ -164,6 +166,28 @@ struct ProfileView: View {
         }
         .task(id: "\(uid)-\(accountStore.sessionEpoch)") {
             await loadProfile(force: false)
+        }
+        .sheet(item: $composeTarget) { mode in
+            ComposeView(mode: mode) {
+                coordinator.showToast("发送成功")
+                triggerCancellationSafeProfileRefresh(showPullSpinner: false, showFeedback: false)
+            }
+        }
+        .alert(
+            "删除微博",
+            isPresented: Binding(
+                get: { pendingDeleteItem != nil },
+                set: { if !$0 { pendingDeleteItem = nil } }
+            )
+        ) {
+            Button("取消", role: .cancel) { pendingDeleteItem = nil }
+            Button("删除", role: .destructive) {
+                guard let target = pendingDeleteItem else { return }
+                pendingDeleteItem = nil
+                Task { await deleteStatus(target) }
+            }
+        } message: {
+            Text("确定要删除这条微博吗？删除后无法恢复。")
         }
     }
 
@@ -623,7 +647,7 @@ struct ProfileView: View {
                 ForEach(list) { item in
                     FeedCardView(
                         item: item,
-                        isCurrentUserPost: item.authorId == accountStore.activeUid,
+                        isCurrentUserPost: (isCurrentUser && selectedTab != .likes) || item.authorId == accountStore.activeUid,
                         isExpandingLongText: expandingIds.contains(item.id),
                         onOpenDetail: { tabNavigation.push(.statusDetail($0)) },
                         onOpenProfile: { targetUid in
@@ -633,6 +657,12 @@ struct ProfileView: View {
                         onTapMention: { name in coordinator.openTopicSearch(name) },
                         onExpandLongText: { target in Task { await expandLongText(target) } },
                         onLike: { target in Task { await togglePostLike(target) } },
+                        onComment: { tabNavigation.push(.statusDetail($0)) },
+                        onLongPressComment: { composeTarget = .comment($0, replyTo: nil) },
+                        onRepost: { tabNavigation.push(.statusDetail($0)) },
+                        onLongPressRepost: { composeTarget = .repost($0) },
+                        onFavorite: { target in Task { await togglePostFavorite(target) } },
+                        onDelete: { target in pendingDeleteItem = target },
                         onCopyText: { msg in coordinator.showToast(msg) }
                     )
                     .onAppear {
@@ -910,6 +940,56 @@ struct ProfileView: View {
             try await holder.client.setLike(item: item, like: next)
         } catch {
             applyLikeUpdate(id: item.id, liked: !next, delta: next ? -1 : 1)
+        }
+    }
+
+    private func applyFavoriteUpdate(id: String, favorited: Bool) {
+        if let idx = posts.firstIndex(where: { $0.id == id }) {
+            posts[idx].favorited = favorited
+        }
+        if let idx = originalPosts.firstIndex(where: { $0.id == id }) {
+            originalPosts[idx].favorited = favorited
+        }
+        if let idx = likedPosts.firstIndex(where: { $0.id == id }) {
+            likedPosts[idx].favorited = favorited
+        }
+        if let idx = userSearchResults.firstIndex(where: { $0.id == id }) {
+            userSearchResults[idx].favorited = favorited
+        }
+    }
+
+    private func togglePostFavorite(_ item: FeedItem) async {
+        let next = !item.favorited
+        applyFavoriteUpdate(id: item.id, favorited: next)
+        do {
+            try await holder.client.setFavorite(item: item, favorite: next)
+            coordinator.showToast(next ? "已收藏" : "已取消收藏")
+        } catch {
+            applyFavoriteUpdate(id: item.id, favorited: !next)
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "操作失败"))
+        }
+    }
+
+    private func deleteStatus(_ target: FeedItem) async {
+        let deleteId = (!target.id.isEmpty && target.id != "0") ? target.id : target.statusId
+        guard !deleteId.isEmpty else { return }
+        do {
+            try await holder.client.deleteStatus(statusId: deleteId)
+            InlineVideoPlaybackManager.shared.stopAll()
+            let matchesDeleted: (FeedItem) -> Bool = { candidate in
+                candidate.id == target.id || (!target.statusId.isEmpty && candidate.statusId == target.statusId)
+            }
+            withAnimation(.easeOut(duration: 0.2)) {
+                posts.removeAll(where: matchesDeleted)
+                originalPosts.removeAll(where: matchesDeleted)
+                likedPosts.removeAll(where: matchesDeleted)
+                userSearchResults.removeAll(where: matchesDeleted)
+            }
+            coordinator.homeRefreshTrigger += 1
+            coordinator.showToast("已删除微博")
+            triggerCancellationSafeProfileRefresh(showPullSpinner: false, showFeedback: false)
+        } catch {
+            coordinator.showToast(UserFriendlyMessages.sanitizeError(error, fallback: "删除失败，请稍后重试"))
         }
     }
 }
