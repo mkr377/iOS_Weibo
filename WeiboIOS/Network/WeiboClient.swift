@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 
 enum WeiboClientError: LocalizedError {
     case notLoggedIn
@@ -71,6 +72,10 @@ final class WeiboClient {
     private var allFollowingApiPath: String?
     private var activeFollowingSource: FollowingFeedSource?
     private var activeOriginalSource: FollowingFeedSource?
+    /// Isolated mobile `m.weibo.cn` cookie jar (holds mobile 6-char `XSRF-TOKEN`, `MLOGIN`, `_T_WM`, etc.)
+    /// so `m.weibo.cn` write endpoints stay authenticated without ever polluting desktop `.weibo.com` cookies.
+    private var mweiboCookies: [String: String] = [:]
+    private var mweiboSessionBootstrapped = false
 
     init(accountStore: WeiboAccountStore) {
         self.accountStore = accountStore
@@ -93,6 +98,8 @@ final class WeiboClient {
         allFollowingApiPath = nil
         activeFollowingSource = nil
         activeOriginalSource = nil
+        mweiboCookies.removeAll()
+        mweiboSessionBootstrapped = false
         desktopBridge.resetSession()
     }
 
@@ -226,6 +233,28 @@ final class WeiboClient {
         params: [String: String],
         referer: String = WeiboEndpoints.home
     ) async throws -> String {
+        await ensureDesktopSessionTokensIfNeeded()
+        do {
+            return try await sendDesktopPostForm(path: path, params: params, referer: referer)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            if shouldFallbackToDesktopBridge(error) {
+                let refreshed = await desktopBridge.ensureWeiboOriginReady(forceReload: true)
+                if refreshed {
+                    return try await sendDesktopPostForm(path: path, params: params, referer: referer)
+                }
+            }
+            throw error
+        }
+    }
+
+    private func sendDesktopPostForm(
+        path: String,
+        params: [String: String],
+        referer: String
+    ) async throws -> String {
         let cookie = try requireCookie()
         guard let url = URL(string: "https://weibo.com\(path)") else { throw WeiboClientError.invalidURL }
         var request = URLRequest(url: url)
@@ -247,6 +276,28 @@ final class WeiboClient {
         path: String,
         payload: [String: Any],
         referer: String = WeiboEndpoints.home
+    ) async throws -> String {
+        await ensureDesktopSessionTokensIfNeeded()
+        do {
+            return try await sendDesktopPostJson(path: path, payload: payload, referer: referer)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            if shouldFallbackToDesktopBridge(error) {
+                let refreshed = await desktopBridge.ensureWeiboOriginReady(forceReload: true)
+                if refreshed {
+                    return try await sendDesktopPostJson(path: path, payload: payload, referer: referer)
+                }
+            }
+            throw error
+        }
+    }
+
+    private func sendDesktopPostJson(
+        path: String,
+        payload: [String: Any],
+        referer: String
     ) async throws -> String {
         let cookie = try requireCookie()
         guard let url = URL(string: "https://weibo.com\(path)") else { throw WeiboClientError.invalidURL }
@@ -872,37 +923,261 @@ final class WeiboClient {
         try WeiboJsonParser.assertMutationSuccess(raw, defaultError: "删除微博失败")
     }
 
-    private func fetchMweiboStToken(cookie: String) async throws -> String {
+    // MARK: - Mobile `m.weibo.cn` Session & Status Publishing
+
+    private static let desktopOnlyCookieNamesForMweibo: Set<String> = [
+        "XSRF-TOKEN",
+        "WBPSESS",
+        "PC_TOKEN",
+    ]
+
+    private func buildMweiboCookieHeader() async throws -> String {
+        let desktopCookie = try requireCookie()
+        let activeSub = WeiboAccountStore.extractCookieValue(desktopCookie, name: "SUB")
+        var cookieMap: [String: String] = [:]
+
+        // 1. Seed base auth cookies (SUB/SUBP/SSOLoginState/ALF/SCF) from active account,
+        //    explicitly excluding desktop-only 24-char XSRF-TOKEN / WBPSESS.
+        for part in desktopCookie.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty, !val.isEmpty, val.lowercased() != "deleted" else { continue }
+            if Self.desktopOnlyCookieNamesForMweibo.contains(key.uppercased()) { continue }
+            cookieMap[key] = val
+        }
+
+        // 2. Overlay matching `.weibo.cn` cookies from WKWebsiteDataStore (e.g. MLOGIN, _T_WM, mobile XSRF-TOKEN).
+        let wkCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let cnCookies = wkCookies.filter { $0.domain.lowercased().contains("weibo.cn") }
+        let cnSub = cnCookies.first(where: { $0.name == "SUB" && !$0.value.isEmpty })?.value
+        if cnSub == nil || activeSub == nil || cnSub == activeSub {
+            for cookie in cnCookies {
+                let key = cookie.name.trimmingCharacters(in: .whitespaces)
+                let val = cookie.value.trimmingCharacters(in: .whitespaces)
+                guard !key.isEmpty, !val.isEmpty, val.lowercased() != "deleted" else { continue }
+                if key == "XSRF-TOKEN" && !WeiboAccountStore.isLikelyMobileXsrfToken(val) { continue }
+                cookieMap[key] = val
+            }
+        }
+
+        // 3. Overlay freshest in-memory `m.weibo.cn` Set-Cookie tokens captured during this session.
+        for (key, val) in mweiboCookies where !key.isEmpty && !val.isEmpty && val.lowercased() != "deleted" {
+            cookieMap[key] = val
+        }
+
+        return cookieMap
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    private func captureMweiboResponseCookies(from response: HTTPURLResponse, url: URL?) async {
+        guard let targetURL = response.url ?? url else { return }
+        var headerFields: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let k = key as? String, let v = value as? String {
+                headerFields[k] = v
+            }
+        }
+        guard !headerFields.isEmpty else { return }
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: targetURL)
+        guard !parsed.isEmpty else { return }
+        let wkStore = WKWebsiteDataStore.default().httpCookieStore
+        for cookie in parsed {
+            let name = cookie.name.trimmingCharacters(in: .whitespaces)
+            let value = cookie.value.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !value.isEmpty, value.lowercased() != "deleted" else { continue }
+            mweiboCookies[name] = value
+            if cookie.domain.lowercased().contains("weibo.cn") {
+                await wkStore.setCookie(cookie)
+            }
+        }
+    }
+
+    /// Performs a lightweight mobile handshake against `https://m.weibo.cn/` (following safe Weibo/Sina SSO redirects)
+    /// so `m.weibo.cn` issues its own `_T_WM`, `MLOGIN`, and 6-char `XSRF-TOKEN` cookies.
+    private func bootstrapMweiboSession() async {
+        guard var currentURL = URL(string: "https://m.weibo.cn/") else { return }
+        for _ in 0..<5 {
+            guard let cookie = try? await buildMweiboCookieHeader() else { break }
+            var req = URLRequest(url: currentURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            req.httpMethod = "GET"
+            req.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+            req.setValue("https://m.weibo.cn/", forHTTPHeaderField: "Referer")
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+
+            guard let (_, response) = try? await session.data(for: req),
+                  let http = response as? HTTPURLResponse else {
+                break
+            }
+            await captureMweiboResponseCookies(from: http, url: currentURL)
+
+            if (300...399).contains(http.statusCode),
+               let loc = http.value(forHTTPHeaderField: "Location"),
+               let nextURL = URL(string: loc, relativeTo: currentURL)?.absoluteURL {
+                let host = (nextURL.host ?? "").lowercased()
+                let path = nextURL.path.lowercased()
+                let isAllowedHost = host.contains("weibo.cn") || host.contains("weibo.com") || host.contains("sina.com.cn")
+                let isInteractiveLoginPage = (path.contains("/signin") || path.contains("/login")) && !path.contains("sso") && !path.contains("crossdomain")
+                guard isAllowedHost && !isInteractiveLoginPage else { break }
+                currentURL = nextURL
+                continue
+            }
+            break
+        }
+        mweiboSessionBootstrapped = true
+    }
+
+    private func requestMweiboConfig() async throws -> (loggedIn: Bool, st: String?) {
         guard let configUrl = URL(string: "https://m.weibo.cn/api/config") else {
             throw WeiboClientError.invalidURL
         }
-        var cfgReq = URLRequest(url: configUrl)
+        let cookie = try await buildMweiboCookieHeader()
+        var cfgReq = URLRequest(url: configUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        cfgReq.httpMethod = "GET"
         applyHeaders(to: &cfgReq, cookie: cookie, referer: "https://m.weibo.cn/", origin: "https://m.weibo.cn")
-        let cfgRaw = try await perform(cfgReq)
-        if let data = cfgRaw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let inner = json["data"] as? [String: Any],
-           let st = inner["st"] as? String, !st.isEmpty {
+        cfgReq.setValue("1", forHTTPHeaderField: "mweibo-pwa")
+
+        let (data, response) = try await session.data(for: cfgReq)
+        guard let http = response as? HTTPURLResponse else {
+            throw WeiboClientError.serverError("网络响应异常")
+        }
+        await captureMweiboResponseCookies(from: http, url: configUrl)
+        let cfgRaw = String(data: data, encoding: .utf8) ?? ""
+        guard (200...299).contains(http.statusCode),
+              !cfgRaw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") else {
+            return (false, nil)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inner = json["data"] as? [String: Any] else {
+            return (false, nil)
+        }
+        let st = (inner["st"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let st, !st.isEmpty {
+            mweiboCookies["XSRF-TOKEN"] = st
+        }
+        let loginFlag: Bool = {
+            if let b = inner["login"] as? Bool { return b }
+            if let n = inner["login"] as? NSNumber { return n.intValue != 0 }
+            if let s = inner["login"] as? String { return s == "1" || s.lowercased() == "true" }
+            if let uid = inner["uid"] as? String, !uid.isEmpty, uid != "0" { return true }
+            if let uidNum = inner["uid"] as? NSNumber, uidNum.int64Value > 0 { return true }
+            return false
+        }()
+        return (loginFlag, (st?.isEmpty == false) ? st : mweiboCookies["XSRF-TOKEN"])
+    }
+
+    private func fetchMweiboStToken(forceBootstrap: Bool = false) async throws -> String {
+        if forceBootstrap || !mweiboSessionBootstrapped {
+            await bootstrapMweiboSession()
+        }
+        var result = try await requestMweiboConfig()
+        if !result.loggedIn || result.st == nil {
+            mweiboCookies.removeAll()
+            await bootstrapMweiboSession()
+            result = try await requestMweiboConfig()
+        }
+        if let st = result.st, !st.isEmpty, result.loggedIn {
+            mweiboCookies["XSRF-TOKEN"] = st
             return st
         }
-        if let xsrf = WeiboAccountStore.extractCookieValue(cookie, name: "XSRF-TOKEN")?.removingPercentEncoding,
-           !xsrf.isEmpty {
-            return xsrf
+        if !result.loggedIn {
+            throw WeiboClientError.serverError("移动端发博登录态未同步，请在设置中重新登录或切换账号后重试")
         }
         throw WeiboClientError.serverError("无法获取发布凭据，请稍后重试")
     }
 
-    func uploadStatusImage(_ jpegData: Data) async throws -> String {
+    private func parsePicUploadId(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate: String
+        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
+            candidate = String(trimmed[start...end])
+        } else {
+            candidate = trimmed
+        }
+        guard let data = candidate.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        func nonEmpty(_ value: Any?) -> String? {
+            guard let v = value else { return nil }
+            let s = "\(v)".trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!s.isEmpty && s != "null" && s != "<null>") ? s : nil
+        }
+        let inner = root["data"] as? [String: Any]
+        if let direct = nonEmpty(root["pic_id"]) ?? nonEmpty(root["pid"])
+            ?? nonEmpty(inner?["pic_id"]) ?? nonEmpty(inner?["pid"]) {
+            return direct
+        }
+        if let pics = (inner?["pics"] as? [String: Any]) ?? (root["pics"] as? [String: Any]) {
+            for (_, entry) in pics {
+                if let item = entry as? [String: Any],
+                   let pid = nonEmpty(item["pid"]) ?? nonEmpty(item["pic_id"]) ?? nonEmpty(item["id"]) {
+                    return pid
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Mirrors Android `WeiboWebSession.nativeUploadImageRawBinary`: uploads raw JPEG directly to
+    /// `picupload.weibo.com` using the proven desktop `.weibo.com` session.
+    private func uploadImageViaDesktopPicUpload(_ jpegData: Data) async throws -> String {
+        await ensureDesktopSessionTokensIfNeeded()
         let cookie = try requireCookie()
-        let st = try await fetchMweiboStToken(cookie: cookie)
+        let uid = accountStore.activeUid ?? accountStore.activeAccount?.uid ?? ""
+        let rawName = (accountStore.activeAccount?.screenName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let nick: String = {
+            if rawName.hasPrefix("@") { return rawName }
+            if !rawName.isEmpty { return "@\(rawName)" }
+            return ""
+        }()
+        var components = URLComponents(string: "https://picupload.weibo.com/interface/pic_upload.php")
+        components?.queryItems = [
+            URLQueryItem(name: "data", value: "1"),
+            URLQueryItem(name: "p", value: "1"),
+            URLQueryItem(name: "url", value: "weibo.com/u/\(uid)"),
+            URLQueryItem(name: "markpos", value: "1"),
+            URLQueryItem(name: "nick", value: nick),
+            URLQueryItem(name: "marks", value: "0"),
+            URLQueryItem(name: "app", value: "miniblog"),
+            URLQueryItem(name: "s", value: "json"),
+            URLQueryItem(name: "pri", value: "null"),
+            URLQueryItem(name: "file_source", value: "1"),
+        ]
+        guard let url = components?.url else {
+            throw WeiboClientError.invalidURL
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        applyHeaders(to: &req, cookie: cookie, referer: WeiboEndpoints.home, origin: "https://weibo.com")
+        req.httpBody = jpegData
+
+        let raw = try await perform(req)
+        guard let picId = parsePicUploadId(from: raw) else {
+            throw WeiboClientError.serverError("图片上传失败，请稍后重试")
+        }
+        return picId
+    }
+
+    private func uploadImageViaMweibo(_ jpegData: Data) async throws -> String {
+        let st = try await fetchMweiboStToken()
+        let cookie = try await buildMweiboCookieHeader()
         guard let url = URL(string: "https://m.weibo.cn/api/statuses/uploadPic") else {
             throw WeiboClientError.invalidURL
         }
         let boundary = "Boundary-\(UUID().uuidString)"
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/compose/", origin: "https://m.weibo.cn")
+        req.setValue("1", forHTTPHeaderField: "mweibo-pwa")
+        req.setValue(st, forHTTPHeaderField: "X-XSRF-TOKEN")
 
         var body = Data()
         func append(_ string: String) {
@@ -919,30 +1194,50 @@ final class WeiboClient {
         append("\r\n--\(boundary)--\r\n")
         req.httpBody = body
 
-        let raw = try await perform(req)
-        guard let data = raw.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let picId = json["pic_id"] as? String, !picId.isEmpty else {
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw WeiboClientError.serverError("网络响应异常")
+        }
+        await captureMweiboResponseCookies(from: http, url: url)
+        let raw = String(data: data, encoding: .utf8) ?? ""
+        guard (200...299).contains(http.statusCode),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<"),
+              let picId = parsePicUploadId(from: raw) else {
             throw WeiboClientError.serverError("图片上传失败，请稍后重试")
         }
         return picId
     }
 
-    func postStatus(content: String, visibility: WeiboPostVisibility, picIds: [String] = []) async throws {
-        let cookie = try requireCookie()
-        let stToken = try await fetchMweiboStToken(cookie: cookie)
+    func uploadStatusImage(_ jpegData: Data) async throws -> String {
+        if let desktopPicId = try? await uploadImageViaDesktopPicUpload(jpegData), !desktopPicId.isEmpty {
+            return desktopPicId
+        }
+        return try await uploadImageViaMweibo(jpegData)
+    }
+
+    private func submitMweiboStatus(
+        content: String,
+        visibility: WeiboPostVisibility,
+        picIds: [String],
+        stToken: String
+    ) async throws -> String {
+        let cookie = try await buildMweiboCookieHeader()
         guard let postUrl = URL(string: "https://m.weibo.cn/api/statuses/update") else {
             throw WeiboClientError.invalidURL
         }
-        var req = URLRequest(url: postUrl)
+        var req = URLRequest(url: postUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         applyHeaders(to: &req, cookie: cookie, referer: "https://m.weibo.cn/compose/", origin: "https://m.weibo.cn")
+        req.setValue("1", forHTTPHeaderField: "mweibo-pwa")
+        req.setValue(stToken, forHTTPHeaderField: "X-XSRF-TOKEN")
+
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         var params: [String: String] = [
             "content": trimmed.isEmpty && !picIds.isEmpty ? "分享图片" : trimmed,
             "visible": String(visibility.rawValue),
             "st": stToken,
+            "_spr": "screen:393x852",
         ]
         if !picIds.isEmpty {
             params["picId"] = picIds.joined(separator: ",")
@@ -952,8 +1247,54 @@ final class WeiboClient {
             "\(k.addingPercentEncoding(withAllowedCharacters: allowed) ?? k)=\(v.addingPercentEncoding(withAllowedCharacters: allowed) ?? v)"
         }.joined(separator: "&")
         req.httpBody = body.data(using: .utf8)
-        let raw = try await perform(req)
-        try WeiboJsonParser.assertMutationSuccess(raw, defaultError: "微博发布失败")
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw WeiboClientError.serverError("网络响应异常")
+        }
+        await captureMweiboResponseCookies(from: http, url: postUrl)
+        let raw = String(data: data, encoding: .utf8) ?? ""
+        guard (200...299).contains(http.statusCode) else {
+            throw WeiboClientError.httpError(http.statusCode, String(raw.prefix(80)))
+        }
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+            throw WeiboClientError.htmlResponse
+        }
+        return raw
+    }
+
+    func postStatus(content: String, visibility: WeiboPostVisibility, picIds: [String] = []) async throws {
+        let stToken = try await fetchMweiboStToken()
+        do {
+            let raw = try await submitMweiboStatus(
+                content: content,
+                visibility: visibility,
+                picIds: picIds,
+                stToken: stToken
+            )
+            try WeiboJsonParser.assertMutationSuccess(raw, defaultError: "微博发布失败")
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            let lower = error.localizedDescription.lowercased()
+            let shouldRetrySession = shouldFallbackToDesktopBridge(error)
+                || lower.contains("登录")
+                || lower.contains("失效")
+                || lower.contains("token")
+                || lower.contains("非法")
+            guard shouldRetrySession else { throw error }
+
+            mweiboCookies.removeAll()
+            let refreshedSt = try await fetchMweiboStToken(forceBootstrap: true)
+            let retryRaw = try await submitMweiboStatus(
+                content: content,
+                visibility: visibility,
+                picIds: picIds,
+                stToken: refreshedSt
+            )
+            try WeiboJsonParser.assertMutationSuccess(retryRaw, defaultError: "微博发布失败")
+        }
     }
 
     // MARK: - Profile
