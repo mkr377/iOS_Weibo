@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ProfileView: View {
     let uid: String
@@ -58,16 +59,34 @@ struct ProfileView: View {
     @State private var avatarBoundsCollector = GalleryBoundsCollector(cornerRadius: 40)
     @State private var albumBoundsCollector = GalleryBoundsCollector(cornerRadius: 0)
 
+    @State private var pullOffset: CGFloat = 0
+    @State private var isPullRefreshing = false
+    @State private var pullTriggeredDuringDrag = false
+    @State private var activeRefreshTask: Task<Void, Never>?
+
+    private let pullRefreshThreshold: CGFloat = 70
+
     private var videoPosts: [FeedItem] {
         posts.filter { $0.media != nil }
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             AppPalette.background(colorScheme).ignoresSafeArea()
 
             ScrollView {
                 VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: ProfileScrollPullOffsetKey.self,
+                                    value: max(0, geo.frame(in: .named("profile_scroll_space")).minY)
+                                )
+                            }
+                        )
+
                     profileCoverAndHeader
 
                     // Original underline tabs + inline user-post search icon
@@ -120,10 +139,14 @@ struct ProfileView: View {
                 }
                 .padding(.bottom, isCurrentUser ? 92 : 36)
             }
+            .coordinateSpace(name: "profile_scroll_space")
             .ignoresSafeArea(edges: .top)
-            .refreshable {
-                await loadProfile(force: true)
+            .onPreferenceChange(ProfileScrollPullOffsetKey.self) { newPull in
+                handlePullOffsetChange(newPull)
             }
+
+            // Visible floating pull-to-refresh indicator positioned cleanly below the Dynamic Island / status bar
+            profilePullRefreshIndicator
         }
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: selectedTab) { _, tab in
@@ -134,8 +157,94 @@ struct ProfileView: View {
                 Task { await loadOriginalPosts(refresh: true) }
             }
         }
+        .onChange(of: coordinator.profileRefreshTrigger) { _, _ in
+            if isCurrentUser {
+                triggerCancellationSafeProfileRefresh(showPullSpinner: false, showFeedback: false)
+            }
+        }
         .task(id: "\(uid)-\(accountStore.sessionEpoch)") {
             await loadProfile(force: false)
+        }
+    }
+
+    @ViewBuilder
+    private var profilePullRefreshIndicator: some View {
+        let progress = min(1.0, max(0.0, (pullOffset - 10) / max(1, pullRefreshThreshold - 10)))
+        let visible = isPullRefreshing || pullOffset > 10
+        if visible {
+            let pullDrop: CGFloat = isPullRefreshing ? 10 : min(22, progress * 18)
+            ZStack {
+                Circle()
+                    .fill(.regularMaterial)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.06),
+                                lineWidth: 0.75
+                            )
+                    )
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.38 : 0.16), radius: 10, x: 0, y: 4)
+
+                if isPullRefreshing {
+                    ProgressView()
+                        .tint(theme.accentColor)
+                        .scaleEffect(0.88)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(progress >= 1.0 ? theme.accentColor : AppPalette.primaryText(colorScheme))
+                        .rotationEffect(.degrees(Double(progress) * 260))
+                }
+            }
+            .frame(width: 36, height: 36)
+            .scaleEffect(isPullRefreshing ? 1.0 : (0.72 + 0.28 * progress))
+            .opacity(isPullRefreshing ? 1.0 : min(1.0, progress * 1.4))
+            .padding(.top, pullDrop)
+            .allowsHitTesting(false)
+            .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            .zIndex(20)
+        }
+    }
+
+    private func handlePullOffsetChange(_ newPull: CGFloat) {
+        if abs(newPull - pullOffset) >= 0.5 || (newPull == 0 && pullOffset != 0) {
+            pullOffset = newPull
+        }
+        if newPull <= 6 {
+            pullTriggeredDuringDrag = false
+            return
+        }
+        if !isPullRefreshing && !pullTriggeredDuringDrag && newPull >= pullRefreshThreshold {
+            pullTriggeredDuringDrag = true
+            let generator = UIImpactFeedbackGenerator(style: .medium)
+            generator.impactOccurred()
+            triggerCancellationSafeProfileRefresh(showPullSpinner: true, showFeedback: true)
+        }
+    }
+
+    private func triggerCancellationSafeProfileRefresh(showPullSpinner: Bool, showFeedback: Bool) {
+        activeRefreshTask?.cancel()
+        if showPullSpinner {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                isPullRefreshing = true
+            }
+        }
+        activeRefreshTask = Task { @MainActor in
+            let succeeded = await loadProfile(force: true)
+            if showPullSpinner {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    isPullRefreshing = false
+                }
+            }
+            if showFeedback {
+                if succeeded {
+                    let haptic = UINotificationFeedbackGenerator()
+                    haptic.notificationOccurred(.success)
+                    coordinator.showToast("已刷新")
+                } else {
+                    coordinator.showToast("刷新失败，请稍后重试", isLoggedIn: accountStore.isLoggedIn)
+                }
+            }
         }
     }
 
@@ -596,11 +705,12 @@ struct ProfileView: View {
 
     // MARK: - Networking
 
-    private func loadProfile(force: Bool) async {
-        guard !uid.isEmpty else { return }
+    @discardableResult
+    private func loadProfile(force: Bool) async -> Bool {
+        guard !uid.isEmpty else { return false }
         let loadKey = "\(uid)-\(accountStore.sessionEpoch)"
         if !force, loadedSessionKey == loadKey, profile != nil {
-            return
+            return true
         }
         let isAccountSwitch = loadedSessionKey != nil && loadedSessionKey != loadKey
         loadedSessionKey = loadKey
@@ -625,20 +735,24 @@ struct ProfileView: View {
         postsHasMore = true
         async let p = try? holder.client.loadUserProfile(uid: uid)
         async let t = try? holder.client.loadUserTimeline(uid: uid, page: 1, originalOnly: false)
+        var anySucceeded = false
         if let fetchedProfile = await p {
             profile = fetchedProfile
             TimelineCacheStore.shared.writeProfile(fetchedProfile)
+            anySucceeded = true
         }
         if let timeline = await t {
             posts = timeline.items.map { $0.normalizedForDisplay() }
             postsHasMore = timeline.nextCursor != nil && !timeline.items.isEmpty
+            anySucceeded = true
         }
         isLoading = false
         if selectedTab == .posts && originalPostsOnly {
             await loadOriginalPosts(refresh: true)
         } else {
-            await loadTabIfNeeded(selectedTab)
+            await loadTabIfNeeded(selectedTab, force: force)
         }
+        return anySucceeded
     }
 
     private func loadMorePosts() async {
@@ -708,16 +822,20 @@ struct ProfileView: View {
         isLoadingMoreOriginalPosts = false
     }
 
-    private func loadTabIfNeeded(_ tab: ProfileTab) async {
+    private func loadTabIfNeeded(_ tab: ProfileTab, force: Bool = false) async {
         guard !uid.isEmpty else { return }
         switch tab {
-        case .photos where photos.isEmpty:
+        case .photos where force || photos.isEmpty:
             isLoading = true
-            photos = (try? await holder.client.loadImageWall(uid: uid)) ?? []
+            if let loaded = try? await holder.client.loadImageWall(uid: uid) {
+                photos = loaded
+            }
             isLoading = false
-        case .likes where likedPosts.isEmpty:
+        case .likes where force || likedPosts.isEmpty:
             isLoading = true
-            likedPosts = ((try? await holder.client.loadUserLiked(uid: uid, page: 1))?.items ?? []).map { $0.normalizedForDisplay() }
+            if let loaded = try? await holder.client.loadUserLiked(uid: uid, page: 1) {
+                likedPosts = loaded.items.map { $0.normalizedForDisplay() }
+            }
             isLoading = false
         default:
             break
@@ -910,5 +1028,12 @@ struct FollowFansListView: View {
             }
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct ProfileScrollPullOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

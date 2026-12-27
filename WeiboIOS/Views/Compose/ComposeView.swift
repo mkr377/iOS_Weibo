@@ -303,6 +303,7 @@ struct ComposeView: View {
                 isEditorFocused = false
                 coordinator.showToast("发布成功")
                 coordinator.homeRefreshTrigger += 1
+                coordinator.profileRefreshTrigger += 1
                 if isEmbeddedTab {
                     coordinator.selectedTab = .home
                 } else {

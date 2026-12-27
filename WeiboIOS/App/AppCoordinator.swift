@@ -24,6 +24,7 @@ final class AppCoordinator {
     var pendingSearchTopic: String?
     var homeScrollToTopTrigger: Int = 0
     var homeRefreshTrigger: Int = 0
+    var profileRefreshTrigger: Int = 0
 
     var toastMessage: String?
     private var lastToastText: String?
