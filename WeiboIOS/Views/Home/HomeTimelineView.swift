@@ -6,8 +6,11 @@ struct HomeTimelineView: View {
     @Environment(WeiboAccountStore.self) private var accountStore
     @Environment(ThemeSettings.self) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var items: [FeedItem] = []
+    @State private var backgroundedAt: Date?
+    @State private var lastResumeRefreshAt: Date = .distantPast
     @State private var nextCursor: String?
     @State private var isLoading = false
     @State private var isLoadingMore = false
@@ -83,11 +86,38 @@ struct HomeTimelineView: View {
         }
         .onChange(of: accountStore.sessionEpoch) { _, _ in
             navPath = []
+            items = []
+            nextCursor = nil
             refreshedChannelsInSession = []
             loadedChannelKey = nil
             activeRefreshTask?.cancel()
             activeRefreshTask = nil
             coordinator.setNavigationDepth(0, for: .home)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .background:
+                backgroundedAt = Date()
+            case .active:
+                guard let leftAt = backgroundedAt else { return }
+                backgroundedAt = nil
+                let now = Date()
+                let isHomeForeground = accountStore.isLoggedIn
+                    && coordinator.selectedTab == .home
+                    && navPath.isEmpty
+                    && !coordinator.showLoginSheet
+                    && coordinator.galleryPresentation == nil
+                    && coordinator.videoPresentation == nil
+                    && !isLoading
+                if isHomeForeground,
+                   now.timeIntervalSince(leftAt) >= 30,
+                   now.timeIntervalSince(lastResumeRefreshAt) >= 30 {
+                    lastResumeRefreshAt = now
+                    Task { await runCancellationSafeRefresh(showToast: false) }
+                }
+            default:
+                break
+            }
         }
     }
 

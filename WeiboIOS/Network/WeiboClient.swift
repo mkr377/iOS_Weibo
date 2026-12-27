@@ -113,7 +113,7 @@ final class WeiboClient {
         let isDesktopWeibo = origin.lowercased().contains("weibo.com")
         let effectiveCookie = isDesktopWeibo ? WeiboAccountStore.sanitizeWeiboComCookieHeader(cookie) : cookie
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(isDesktopWeibo ? Self.desktopUserAgent : Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -132,12 +132,14 @@ final class WeiboClient {
         }
     }
 
-    private func perform(_ request: URLRequest) async throws -> String {
+    private func perform(_ request: URLRequest, mergeResponseCookies: Bool = true) async throws -> String {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw WeiboClientError.serverError("网络响应异常")
         }
-        accountStore.mergeResponseCookies(from: http, url: request.url)
+        if mergeResponseCookies {
+            accountStore.mergeResponseCookies(from: http, url: request.url)
+        }
         let body = String(data: data, encoding: .utf8) ?? ""
         guard (200...299).contains(http.statusCode) else {
             throw WeiboClientError.httpError(http.statusCode, String(body.prefix(80)))
@@ -197,7 +199,7 @@ final class WeiboClient {
         request.httpMethod = "GET"
         applyHeaders(to: &request, cookie: cookie, referer: referer)
         do {
-            let raw = try await perform(request)
+            let raw = try await perform(request, mergeResponseCookies: overrideCookie == nil)
             if overrideCookie == nil && allowBridgeFallback,
                WeiboJsonParser.timelineRejectionReason(raw) != nil {
                 if let bridgeRaw = try? await desktopBridge.fetchDesktopJson(path: path, params: params),
@@ -280,7 +282,7 @@ final class WeiboClient {
                 var req = URLRequest(url: url)
                 req.httpMethod = "GET"
                 applyHeaders(to: &req, cookie: mobileCookie, referer: "https://m.weibo.cn/", origin: "https://m.weibo.cn")
-                if let raw = try? await perform(req),
+                if let raw = try? await perform(req, mergeResponseCookies: false),
                    let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
                     resolved = info
                 }

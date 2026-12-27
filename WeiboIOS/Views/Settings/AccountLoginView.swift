@@ -46,9 +46,10 @@ enum WeiboWebViewGuard {
     })();
     """
 
-    static func makeGuardedConfiguration() -> WKWebViewConfiguration {
+    @MainActor
+    static func makeGuardedConfiguration(dataStore: WKWebsiteDataStore? = nil) -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = dataStore ?? .default()
         let script = WKUserScript(
             source: antiJumpUserScriptSource,
             injectionTime: .atDocumentStart,
@@ -151,8 +152,10 @@ struct AccountLoginView: View {
 
     @State private var webCommand = LoginWebCommand()
     @State private var crossDomainTriggered = false
-    @State private var lastAutoTriedCookieSignature: String = ""
-    @State private var pageFinishRetryUsed = false
+    @State private var firstAuthCookieDetectedAt: Date?
+    @State private var lastAutoAttemptSignature: String = ""
+    @State private var lastAutoAttemptAt: Date = .distantPast
+    @State private var autoAttemptCountForSignature: Int = 0
     @State private var loginCompleted = false
 
     var body: some View {
@@ -186,12 +189,22 @@ struct AccountLoginView: View {
                         onProgress: { loadProgress = $0 },
                         onCanGoBack: { canGoBack = $0 },
                         onError: { msg in pageError = msg },
+                        onNavigationActivity: { url in
+                            guard let host = url?.host?.lowercased(), !host.isEmpty else { return }
+                            if (host == "weibo.com" || host == "www.weibo.com" || host == "m.weibo.cn") && !host.contains("passport") {
+                                Task { await checkCookiesAndFinalize(manual: false, forceRetry: false) }
+                            }
+                        },
                         onPageFinished: { url in
                             pageError = nil
                             let host = url?.host?.lowercased() ?? ""
-                            let allowPageRetry = !pageFinishRetryUsed && (host.contains("weibo.com") || host.contains("m.weibo.cn"))
-                            if allowPageRetry { pageFinishRetryUsed = true }
-                            Task { await checkCookiesAndFinalize(manual: false, forceRetry: allowPageRetry) }
+                            let isLoggedInSurface = (host == "weibo.com" || host == "www.weibo.com" || host == "m.weibo.cn")
+                                && !host.contains("passport")
+                            if isLoggedInSurface {
+                                // Reset cooldown when weibo.com / m.weibo.cn finishes loading so a prior early attempt never locks out completion.
+                                lastAutoAttemptAt = .distantPast
+                                Task { await checkCookiesAndFinalize(manual: false, forceRetry: true) }
+                            }
                         }
                     )
                     .opacity(pageError == nil ? 1 : 0)
@@ -220,7 +233,8 @@ struct AccountLoginView: View {
             }
         }
         .task {
-            await accountStore.clearWKWebViewSessionData()
+            // LoginWKWebView uses an isolated non-persistent WKWebsiteDataStore so adding a secondary
+            // account never collides with or wipes the active account's default WKWebView session.
             webCommand.loadInitial()
             await pollLoginCookies()
         }
@@ -325,41 +339,82 @@ struct AccountLoginView: View {
         .background(AppPalette.background(colorScheme))
     }
 
+    private func canTriggerAutoAttempt(for signature: String) -> Bool {
+        if signature != lastAutoAttemptSignature {
+            return true
+        }
+        guard autoAttemptCountForSignature < 4 else { return false }
+        return Date().timeIntervalSince(lastAutoAttemptAt) >= 2.2
+    }
+
     private func pollLoginCookies() async {
         while !Task.isCancelled && !loginCompleted {
-            try? await Task.sleep(for: .milliseconds(700))
+            try? await Task.sleep(for: .milliseconds(600))
             if Task.isCancelled || loginCompleted || isVerifying { continue }
-            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            let cookies = await webCommand.dataStore.httpCookieStore.allCookies()
+            let now = Date()
+
             if WeiboAccountStore.hasWeiboComSubCookie(in: cookies) {
+                if firstAuthCookieDetectedAt == nil {
+                    firstAuthCookieDetectedAt = now
+                }
+                let elapsed = now.timeIntervalSince(firstAuthCookieDetectedAt ?? now)
                 let sig = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "weibo.com")
+                let hasDesktopTokens = WeiboAccountStore.hasWeiboDesktopSessionTokens(sig)
+
                 // If `.weibo.com` has `SUB` but hasn't finished issuing `XSRF-TOKEN`/`WBPSESS` yet,
-                // load `https://weibo.com/` once in desktop mode so desktop session tokens are captured cleanly.
-                if !crossDomainTriggered && !WeiboAccountStore.hasWeiboDesktopSessionTokens(sig) {
+                // avoid interrupting an in-flight SSO redirect to weibo.com; only force-sync if idle or stalled.
+                if !hasDesktopTokens && !crossDomainTriggered && (!webCommand.isNavigatingToWeiboDesktop || elapsed >= 2.2) {
                     crossDomainTriggered = true
                     isSyncingCrossDomain = true
                     statusBanner = "正在同步微博网页会话…"
                     webCommand.syncDesktopWeiboSession()
                     continue
                 }
-                if sig != lastAutoTriedCookieSignature {
+
+                let readyToFinalize = hasDesktopTokens || webCommand.isSettledOnWeiboHome || elapsed >= 2.4
+                if readyToFinalize && canTriggerAutoAttempt(for: sig) {
                     await checkCookiesAndFinalize(manual: false)
                     if loginCompleted { break }
                 }
-            } else if !crossDomainTriggered && WeiboAccountStore.hasAnyWeiboSessionCookie(in: cookies) {
-                crossDomainTriggered = true
-                isSyncingCrossDomain = true
-                webCommand.syncDesktopWeiboSession()
+            } else if WeiboAccountStore.hasAnyWeiboSessionCookie(in: cookies) {
+                if firstAuthCookieDetectedAt == nil {
+                    firstAuthCookieDetectedAt = now
+                }
+                let elapsed = now.timeIntervalSince(firstAuthCookieDetectedAt ?? now)
+                if !crossDomainTriggered && (!webCommand.isNavigatingToWeiboDesktop || elapsed >= 1.8) {
+                    crossDomainTriggered = true
+                    isSyncingCrossDomain = true
+                    statusBanner = "正在同步微博网页会话…"
+                    webCommand.syncDesktopWeiboSession()
+                    continue
+                }
+                // Fallback: if `.weibo.com` still lacks SUB after cross-domain sync settles,
+                // allow finalizing with a verified `.weibo.cn` SUB cookie rather than staying stuck forever.
+                if crossDomainTriggered && elapsed >= 4.5 && WeiboAccountStore.hasAnySubCookie(in: cookies) {
+                    let fallbackSig = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "m.weibo.cn")
+                    if canTriggerAutoAttempt(for: fallbackSig) {
+                        await checkCookiesAndFinalize(manual: false, allowMobileFallback: true)
+                        if loginCompleted { break }
+                    }
+                }
             }
         }
     }
 
-    private func checkCookiesAndFinalize(manual: Bool, forceRetry: Bool = false) async {
+    private func checkCookiesAndFinalize(
+        manual: Bool,
+        forceRetry: Bool = false,
+        allowMobileFallback: Bool = false
+    ) async {
         guard !isVerifying, !loginCompleted else { return }
-        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let cookies = await webCommand.dataStore.httpCookieStore.allCookies()
         let desktopHeader = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "weibo.com")
         let mobileHeader = WeiboAccountStore.buildCookieHeader(from: cookies, forHost: "m.weibo.cn")
 
-        guard WeiboAccountStore.hasAuthenticatedCookie(desktopHeader) else {
+        let hasDesktopAuth = WeiboAccountStore.hasAuthenticatedCookie(desktopHeader)
+        let hasMobileAuth = WeiboAccountStore.hasAuthenticatedCookie(mobileHeader)
+        guard hasDesktopAuth || ((manual || allowMobileFallback) && hasMobileAuth) else {
             if manual {
                 if WeiboAccountStore.hasAnyWeiboSessionCookie(in: cookies) && !crossDomainTriggered {
                     crossDomainTriggered = true
@@ -373,37 +428,56 @@ struct AccountLoginView: View {
             return
         }
 
-        if !manual && !forceRetry && desktopHeader == lastAutoTriedCookieSignature {
+        let effectiveCookieHeader = hasDesktopAuth ? desktopHeader : mobileHeader
+        if !manual && !forceRetry && !canTriggerAutoAttempt(for: effectiveCookieHeader) {
             return
         }
-        lastAutoTriedCookieSignature = desktopHeader
+        if effectiveCookieHeader != lastAutoAttemptSignature {
+            lastAutoAttemptSignature = effectiveCookieHeader
+            autoAttemptCountForSignature = 0
+        }
+        if !manual {
+            autoAttemptCountForSignature += 1
+        }
+        lastAutoAttemptAt = Date()
 
         isVerifying = true
         statusBanner = nil
         do {
-            let pageFallback = await webCommand.readLoadedUserConfig()
+            let pageFallback = await webCommand.fetchUserConfigInLoginWebView()
             let info = try await holder.client.fetchCurrentUserConfig(
-                cookie: desktopHeader,
+                cookie: effectiveCookieHeader,
                 mweiboCookie: mobileHeader,
                 webPageFallback: pageFallback
             )
+            // Re-harvest isolated login cookies right after verification in case the login page issued fresher tokens.
+            let latestCookies = await webCommand.dataStore.httpCookieStore.allCookies()
+            let latestDesktopHeader = WeiboAccountStore.buildCookieHeader(from: latestCookies, forHost: "weibo.com")
+            let finalCookieHeader = WeiboAccountStore.hasAuthenticatedCookie(latestDesktopHeader)
+                ? latestDesktopHeader
+                : effectiveCookieHeader
+            let cookiesToSync = latestCookies.isEmpty ? cookies : latestCookies
+
+            loginCompleted = true
             holder.client.resetSessionCache()
             await accountStore.upsertAccount(
                 uid: info.uid,
                 screenName: info.screenName,
                 avatarUrl: info.avatarUrl,
-                cookieHeader: desktopHeader
+                cookieHeader: finalCookieHeader,
+                webCookiesToSync: cookiesToSync
             )
-            loginCompleted = true
             coordinator.resetForAccountChange(uid: info.uid)
+            coordinator.selectedTab = .home
+            coordinator.showLoginSheet = false
             coordinator.showToast("已登录 \(info.screenName)", allowWhenSignedOut: true)
             onLoginSuccess?()
             dismiss()
         } catch {
             if manual {
                 statusBanner = UserFriendlyMessages.sanitizeError(error, fallback: "登录校验未通过，请稍后重试")
-            } else {
-                statusBanner = "已完成网页登录，若未自动返回请点击右上角「完成」"
+            } else if autoAttemptCountForSignature >= 2 {
+                statusBanner = "已完成网页登录，正在重试同步（也可点右上角「完成」）"
             }
         }
         isVerifying = false
@@ -413,8 +487,26 @@ struct AccountLoginView: View {
 
 @MainActor
 private final class LoginWebCommand {
+    let dataStore: WKWebsiteDataStore = .nonPersistent()
     weak var webView: WKWebView?
     let initialURL = URL(string: WeiboEndpoints.passportLogin)!
+
+    var isNavigatingToWeiboDesktop: Bool {
+        guard let webView, webView.isLoading, let host = webView.url?.host?.lowercased() else {
+            return false
+        }
+        return host == "weibo.com"
+            || host == "www.weibo.com"
+            || host.hasSuffix(".weibo.com")
+            || host.contains("login.sina.com.cn")
+    }
+
+    var isSettledOnWeiboHome: Bool {
+        guard let webView, !webView.isLoading, let host = webView.url?.host?.lowercased() else {
+            return false
+        }
+        return (host == "weibo.com" || host == "www.weibo.com") && !host.contains("passport")
+    }
 
     func loadInitial() {
         webView?.customUserAgent = nil
@@ -441,6 +533,52 @@ private final class LoginWebCommand {
         webView?.goBack()
     }
 
+    /// Resolves the logged-in user directly inside the isolated login WKWebView via same-origin
+    /// `/ajax/config` or `/api/config`, falling back to `window.$CONFIG` / page HTML inspection.
+    func fetchUserConfigInLoginWebView() async -> (uid: String, screenName: String, avatarUrl: String?)? {
+        if let webView, let host = webView.url?.host?.lowercased() {
+            let apiPath: String? = {
+                if host == "weibo.com" || host == "www.weibo.com" {
+                    return WeiboEndpoints.config
+                }
+                if host == "m.weibo.cn" {
+                    return "/api/config"
+                }
+                return nil
+            }()
+            if let apiPath {
+                let fetchScript = """
+                try {
+                  const resp = await fetch(path, {
+                    method: 'GET',
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: {
+                      'accept': 'application/json, text/plain, */*',
+                      'x-requested-with': 'XMLHttpRequest'
+                    }
+                  });
+                  if (!resp.ok) return '';
+                  return await resp.text();
+                } catch (e) {
+                  return '';
+                }
+                """
+                if let raw = try? await webView.callAsyncJavaScript(
+                    fetchScript,
+                    arguments: ["path": apiPath],
+                    in: nil,
+                    contentWorld: .page
+                ) as? String,
+                !raw.isEmpty,
+                let parsed = WeiboJsonParser.parseCurrentUserConfig(raw) {
+                    return parsed
+                }
+            }
+        }
+        return await readLoadedUserConfig()
+    }
+
     /// Reads logged-in user info directly from the loaded weibo.com / m.weibo.cn page context as fallback.
     func readLoadedUserConfig() async -> (uid: String, screenName: String, avatarUrl: String?)? {
         guard let webView else { return nil }
@@ -451,7 +589,6 @@ private final class LoginWebCommand {
             var u = c.user || (window.$render_data && window.$render_data.user) || {};
             var uid = String(c.uid || u.idstr || u.id || '');
             if (!uid || uid === '0' || uid === 'undefined' || uid === 'null') {
-              var m = document.cookie.match(/(?:^|;\\s*)SUBP=([^;]+)/);
               var htmlMatch = document.documentElement && document.documentElement.innerHTML.match(/"uid"\\s*:\\s*"?(\\d{5,15})"?/);
               if (htmlMatch) uid = htmlMatch[1];
             }
@@ -488,6 +625,7 @@ private struct LoginWKWebView: UIViewRepresentable {
     let onProgress: (Double) -> Void
     let onCanGoBack: (Bool) -> Void
     let onError: (String) -> Void
+    let onNavigationActivity: (URL?) -> Void
     let onPageFinished: (URL?) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -495,12 +633,13 @@ private struct LoginWKWebView: UIViewRepresentable {
             onProgress: onProgress,
             onCanGoBack: onCanGoBack,
             onError: onError,
+            onNavigationActivity: onNavigationActivity,
             onPageFinished: onPageFinished
         )
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WeiboWebViewGuard.makeGuardedConfiguration()
+        let config = WeiboWebViewGuard.makeGuardedConfiguration(dataStore: command.dataStore)
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
@@ -518,6 +657,7 @@ private struct LoginWKWebView: UIViewRepresentable {
         let onProgress: (Double) -> Void
         let onCanGoBack: (Bool) -> Void
         let onError: (String) -> Void
+        let onNavigationActivity: (URL?) -> Void
         let onPageFinished: (URL?) -> Void
         private var progressObs: NSKeyValueObservation?
         private var backObs: NSKeyValueObservation?
@@ -526,11 +666,13 @@ private struct LoginWKWebView: UIViewRepresentable {
             onProgress: @escaping (Double) -> Void,
             onCanGoBack: @escaping (Bool) -> Void,
             onError: @escaping (String) -> Void,
+            onNavigationActivity: @escaping (URL?) -> Void,
             onPageFinished: @escaping (URL?) -> Void
         ) {
             self.onProgress = onProgress
             self.onCanGoBack = onCanGoBack
             self.onError = onError
+            self.onNavigationActivity = onNavigationActivity
             self.onPageFinished = onPageFinished
         }
 
@@ -568,6 +710,15 @@ private struct LoginWKWebView: UIViewRepresentable {
                 webView.load(WeiboWebViewGuard.makeInternalRequest(url: url))
             }
             return nil
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            onCanGoBack(webView.canGoBack)
+            onNavigationActivity(webView.url)
+        }
+
+        func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+            onNavigationActivity(webView.url)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

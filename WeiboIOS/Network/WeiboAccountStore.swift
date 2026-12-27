@@ -55,6 +55,15 @@ final class WeiboAccountStore {
         }
     }
 
+    static func hasAnySubCookie(in cookies: [HTTPCookie]) -> Bool {
+        cookies.contains { cookie in
+            let domain = cookie.domain.lowercased()
+            return (domain.contains("weibo.com") || domain.contains("weibo.cn"))
+                && cookie.name == "SUB"
+                && cookie.value.count > 4
+        }
+    }
+
     static func extractCookieValue(_ cookie: String, name: String) -> String? {
         let prefix = "\(name)="
         for part in cookie.split(separator: ";") {
@@ -166,7 +175,13 @@ final class WeiboAccountStore {
         return preferCn ? joined : sanitizeWeiboComCookieHeader(joined)
     }
 
-    func upsertAccount(uid: String, screenName: String, avatarUrl: String?, cookieHeader: String) async {
+    func upsertAccount(
+        uid: String,
+        screenName: String,
+        avatarUrl: String?,
+        cookieHeader: String,
+        webCookiesToSync: [HTTPCookie]? = nil
+    ) async {
         guard !uid.isEmpty else { return }
         let cleanHeader = Self.sanitizeWeiboComCookieHeader(cookieHeader)
         let finalHeader = Self.hasAuthenticatedCookie(cleanHeader) ? cleanHeader : cookieHeader
@@ -187,10 +202,16 @@ final class WeiboAccountStore {
                 at: 0
             )
         }
+        // Clear previous account's default WKWebView cookies and seed the new account's cookies
+        // BEFORE bumping sessionEpoch so ContentView/HomeTimelineView never race with cookie cleanup.
+        await clearWKWebViewSessionData()
+        if let webCookiesToSync, !webCookiesToSync.isEmpty {
+            await syncRawCookiesToWKWebView(webCookiesToSync)
+        }
+        await syncCookieHeaderToWKWebView(finalHeader)
         activeUid = uid
         sessionEpoch += 1
         save()
-        await syncCookieHeaderToWKWebView(finalHeader)
     }
 
     func updateActiveCookie(_ cookieHeader: String) {
@@ -274,11 +295,11 @@ final class WeiboAccountStore {
 
     func switchAccount(to uid: String) async {
         guard let target = accounts.first(where: { $0.uid == uid }) else { return }
+        await clearWKWebViewSessionData()
+        await syncCookieHeaderToWKWebView(target.cookieHeader)
         activeUid = uid
         sessionEpoch += 1
         save()
-        await clearWKWebViewSessionData()
-        await syncCookieHeaderToWKWebView(target.cookieHeader)
     }
 
     /// Sign out of the active account while keeping saved accounts list intact unless removed.
@@ -333,6 +354,24 @@ final class WeiboAccountStore {
                     await store.setCookie(cookie)
                 }
             }
+        }
+    }
+
+    func syncRawCookiesToWKWebView(_ cookies: [HTTPCookie]) async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased()
+            guard domain.contains("weibo.com") || domain.contains("weibo.cn") || domain.contains("sina.com.cn") else {
+                continue
+            }
+            let name = cookie.name.trimmingCharacters(in: .whitespaces)
+            let value = cookie.value.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !value.isEmpty, value.lowercased() != "deleted" else { continue }
+            if domain.contains("weibo.com") &&
+                (Self.mobileOnlyCookieNames.contains(name.uppercased()) || (name == "XSRF-TOKEN" && Self.isLikelyMobileXsrfToken(value))) {
+                continue
+            }
+            await store.setCookie(cookie)
         }
     }
 

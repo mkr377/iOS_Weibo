@@ -147,7 +147,7 @@ struct ContentView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .fullScreenCover(isPresented: $coordinator.showLoginSheet) {
             AccountLoginView(addingSecondaryAccount: coordinator.addingSecondaryAccount) {
-                coordinator.homeRefreshTrigger += 1
+                coordinator.selectedTab = .home
             }
         }
         .task(id: accountStore.sessionEpoch) {
