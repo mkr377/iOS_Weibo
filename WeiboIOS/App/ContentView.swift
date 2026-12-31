@@ -19,30 +19,40 @@ struct ContentView: View {
                 .accessibilityHidden(true)
 
             // Keep top-level tab states alive so switching tabs preserves scroll position
-            ZStack {
-                HomeTimelineView()
-                    .opacity(coordinator.selectedTab == .home ? 1 : 0)
-                    .allowsHitTesting(coordinator.selectedTab == .home)
-
-                if theme.showMessagesTab {
-                    MessagesWebView()
-                        .opacity(coordinator.selectedTab == .messages ? 1 : 0)
-                        .allowsHitTesting(coordinator.selectedTab == .messages)
+            VStack(spacing: 0) {
+                if accountStore.isCurrentSessionInvalidated && coordinator.authExpiredBannerVisible && !coordinator.showLoginSheet {
+                    AuthExpiredTopBanner {
+                        coordinator.openRelogin()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
-                SearchView()
-                    .opacity(coordinator.selectedTab == .search ? 1 : 0)
-                    .allowsHitTesting(coordinator.selectedTab == .search)
+                ZStack {
+                    HomeTimelineView()
+                        .opacity(coordinator.selectedTab == .home ? 1 : 0)
+                        .allowsHitTesting(coordinator.selectedTab == .home)
 
-                if theme.showComposeTab {
-                    ComposeView(mode: .status, isEmbeddedTab: true)
-                        .opacity(coordinator.selectedTab == .compose ? 1 : 0)
-                        .allowsHitTesting(coordinator.selectedTab == .compose)
+                    if theme.showMessagesTab {
+                        MessagesWebView()
+                            .opacity(coordinator.selectedTab == .messages ? 1 : 0)
+                            .allowsHitTesting(coordinator.selectedTab == .messages)
+                    }
+
+                    SearchView()
+                        .opacity(coordinator.selectedTab == .search ? 1 : 0)
+                        .allowsHitTesting(coordinator.selectedTab == .search)
+
+                    if theme.showComposeTab {
+                        ComposeView(mode: .status, isEmbeddedTab: true)
+                            .opacity(coordinator.selectedTab == .compose ? 1 : 0)
+                            .allowsHitTesting(coordinator.selectedTab == .compose)
+                    }
+
+                    MineTabContainer()
+                        .opacity(coordinator.selectedTab == .mine ? 1 : 0)
+                        .allowsHitTesting(coordinator.selectedTab == .mine)
                 }
-
-                MineTabContainer()
-                    .opacity(coordinator.selectedTab == .mine ? 1 : 0)
-                    .allowsHitTesting(coordinator.selectedTab == .mine)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -145,10 +155,21 @@ struct ContentView: View {
             }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .fullScreenCover(isPresented: $coordinator.showLoginSheet) {
-            AccountLoginView(addingSecondaryAccount: coordinator.addingSecondaryAccount) {
-                coordinator.selectedTab = .home
+        .alert("微博授权已失效", isPresented: $coordinator.showAuthExpiredAlert) {
+            Button("稍后再说", role: .cancel) {
+                coordinator.dismissAuthExpiredAlert()
             }
+            Button("重新登录") {
+                coordinator.openRelogin()
+            }
+        } message: {
+            Text(coordinator.authExpiredMessage)
+        }
+        .fullScreenCover(isPresented: $coordinator.showLoginSheet) {
+            AccountLoginView(
+                addingSecondaryAccount: coordinator.addingSecondaryAccount,
+                reloginMode: coordinator.reloginMode
+            )
         }
         .task(id: accountStore.sessionEpoch) {
             holder.client.resetSessionCache()
@@ -156,6 +177,48 @@ struct ContentView: View {
                 await accountStore.syncCookieHeaderToWKWebView(cookie)
             }
         }
+    }
+}
+
+private struct AuthExpiredTopBanner: View {
+    let onRelogin: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: onRelogin) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(AppPalette.destructiveRed)
+
+                Text("微博授权已失效，点击重新登录")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(AppPalette.primaryText(colorScheme))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Text("重新登录")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(AppPalette.destructiveRed, in: Capsule())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                AppPalette.destructiveRed.opacity(colorScheme == .dark ? 0.22 : 0.11)
+            )
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(AppPalette.destructiveRed.opacity(colorScheme == .dark ? 0.32 : 0.18))
+                    .frame(height: 0.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -191,11 +254,19 @@ private struct MineTabContainer: View {
                     ProfileView(uid: uid, isCurrentUser: true)
                 } else {
                     ZStack(alignment: .topTrailing) {
+                        let isAuthExpired = accountStore.isCurrentSessionInvalidated && accountStore.activeAccount != nil
                         BrandLoginPrompt(
-                            title: "登录查看个人主页",
-                            subtitle: "登录后可查看你的微博、相册、视频、赞过与多账号管理"
+                            title: isAuthExpired ? "微博授权已失效" : "登录查看个人主页",
+                            subtitle: isAuthExpired
+                                ? "当前账号的登录凭证已过期，重新登录后即可恢复个人主页与完整互动"
+                                : "登录后可查看你的微博、相册、视频、赞过与多账号管理",
+                            actionLabel: isAuthExpired ? "重新登录" : "立即登录"
                         ) {
-                            coordinator.openLogin(addingSecondary: false)
+                            if isAuthExpired {
+                                coordinator.openRelogin()
+                            } else {
+                                coordinator.openLogin(addingSecondary: false)
+                            }
                         }
 
                         Button {

@@ -3,6 +3,7 @@ import WebKit
 
 enum WeiboClientError: LocalizedError {
     case notLoggedIn
+    case authExpired(String)
     case invalidURL
     case httpError(Int, String)
     case htmlResponse
@@ -12,11 +13,22 @@ enum WeiboClientError: LocalizedError {
         switch self {
         case .notLoggedIn:
             return "请先登录微博账号"
+        case .authExpired:
+            return "登录状态已失效，请重新登录"
         case .invalidURL:
             return "请求异常，请稍后重试"
-        case .httpError(let code, _):
-            if code == 401 || code == 403 {
+        case .httpError(let code, let detail):
+            if code == 401 {
                 return "登录状态已失效，请重新登录"
+            }
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308),
+               WeiboAuthDetection.isLoginRedirectUrl(detail) {
+                return "登录状态已失效，请重新登录"
+            }
+            if code == 403 {
+                return WeiboAuthDetection.isAuthHintMessage(detail)
+                    ? "登录状态已失效，请重新登录"
+                    : "当前内容暂无访问权限，请稍后再试"
             }
             return "网络请求异常，请稍后重试"
         case .htmlResponse:
@@ -104,6 +116,9 @@ final class WeiboClient {
     }
 
     private func requireCookie() throws -> String {
+        if accountStore.isCurrentSessionInvalidated {
+            throw WeiboClientError.authExpired("session-already-invalidated")
+        }
         guard let cookie = accountStore.activeAccount?.cookieHeader,
               WeiboAccountStore.hasAuthenticatedCookie(cookie) else {
             throw WeiboClientError.notLoggedIn
@@ -139,26 +154,51 @@ final class WeiboClient {
         }
     }
 
-    private func perform(_ request: URLRequest, mergeResponseCookies: Bool = true) async throws -> String {
+    private func perform(
+        _ request: URLRequest,
+        mergeResponseCookies: Bool = true,
+        expectJson: Bool = true,
+        checkMobileConfigLogin: Bool = false,
+        notifyAuthExpired: Bool = true
+    ) async throws -> String {
+        let requestEpoch = accountStore.sessionEpoch
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw WeiboClientError.serverError("网络响应异常")
         }
+        let body = String(data: data, encoding: .utf8) ?? ""
+        let locationHeader = http.value(forHTTPHeaderField: "Location")
+        let finalUrl = http.url?.absoluteString ?? request.url?.absoluteString
+        if let authReason = WeiboAuthDetection.detectAuthExpiredInHttp(
+            statusCode: http.statusCode,
+            locationHeader: locationHeader,
+            finalUrl: finalUrl,
+            body: body,
+            expectJson: expectJson,
+            checkMobileConfigLogin: checkMobileConfigLogin
+        ) {
+            if notifyAuthExpired {
+                accountStore.markCurrentSessionAuthExpired(reason: authReason, expectedSessionEpoch: requestEpoch)
+            }
+            throw WeiboClientError.authExpired(authReason)
+        }
         if mergeResponseCookies {
             accountStore.mergeResponseCookies(from: http, url: request.url)
         }
-        let body = String(data: data, encoding: .utf8) ?? ""
         guard (200...299).contains(http.statusCode) else {
-            throw WeiboClientError.httpError(http.statusCode, String(body.prefix(80)))
+            let detail = locationHeader ?? String(body.prefix(120))
+            throw WeiboClientError.httpError(http.statusCode, detail)
         }
-        if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+        if expectJson && body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
             throw WeiboClientError.htmlResponse
         }
         return body
     }
 
     private func ensureDesktopSessionTokensIfNeeded() async {
-        guard let cookie = accountStore.activeAccount?.cookieHeader,
+        guard !accountStore.isCurrentSessionInvalidated,
+              !desktopBridge.isRedirectedToLogin,
+              let cookie = accountStore.activeAccount?.cookieHeader,
               WeiboAccountStore.hasAuthenticatedCookie(cookie) else {
             return
         }
@@ -171,12 +211,17 @@ final class WeiboClient {
     }
 
     private func shouldFallbackToDesktopBridge(_ error: Error) -> Bool {
+        if WeiboAuthDetection.isAuthExpiredError(error)
+            || accountStore.isCurrentSessionInvalidated
+            || desktopBridge.isRedirectedToLogin {
+            return false
+        }
         if let clientError = error as? WeiboClientError {
             switch clientError {
             case .htmlResponse:
-                return true
+                return false
             case .httpError(let code, _):
-                return code == 301 || code == 302 || code == 303 || code == 307 || code == 401 || code == 403
+                return code == 301 || code == 302 || code == 303 || code == 307 || code == 403
             default:
                 return false
             }
@@ -189,9 +234,11 @@ final class WeiboClient {
         params: [String: String] = [:],
         referer: String = WeiboEndpoints.home,
         overrideCookie: String? = nil,
-        allowBridgeFallback: Bool = true
+        allowBridgeFallback: Bool = true,
+        notifyAuthExpired: Bool = true
     ) async throws -> String {
         let cookie = try overrideCookie ?? requireCookie()
+        let effectiveNotify = notifyAuthExpired && overrideCookie == nil
         var components = URLComponents(string: "https://weibo.com\(path)")
         if !params.isEmpty {
             var items = components?.queryItems ?? []
@@ -206,7 +253,12 @@ final class WeiboClient {
         request.httpMethod = "GET"
         applyHeaders(to: &request, cookie: cookie, referer: referer)
         do {
-            let raw = try await perform(request, mergeResponseCookies: overrideCookie == nil)
+            let raw = try await perform(
+                request,
+                mergeResponseCookies: overrideCookie == nil,
+                expectJson: true,
+                notifyAuthExpired: effectiveNotify
+            )
             if overrideCookie == nil && allowBridgeFallback,
                WeiboJsonParser.timelineRejectionReason(raw) != nil {
                 if let bridgeRaw = try? await desktopBridge.fetchDesktopJson(path: path, params: params),
@@ -217,6 +269,9 @@ final class WeiboClient {
             return raw
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            if WeiboAuthDetection.isAuthExpiredError(error) {
                 throw error
             }
             if overrideCookie == nil && allowBridgeFallback && shouldFallbackToDesktopBridge(error) {
@@ -316,12 +371,27 @@ final class WeiboClient {
         mweiboCookie: String? = nil,
         webPageFallback: (uid: String, screenName: String, avatarUrl: String?)? = nil
     ) async throws -> (uid: String, screenName: String, avatarUrl: String?) {
+        let isProbingActiveSession = (cookie == nil)
+        let probeEpoch = accountStore.sessionEpoch
         var resolved: (uid: String, screenName: String, avatarUrl: String?)? = nil
+        var desktopAuthFailureReason: String? = nil
+        var mobileAuthFailureReason: String? = nil
 
-        // 1. Try desktop weibo.com/ajax/config
-        if let raw = try? await fetchJson(path: WeiboEndpoints.config, overrideCookie: cookie),
-           let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
-            resolved = info
+        // 1. Try desktop weibo.com/ajax/config (probe without prematurely invalidating active session)
+        do {
+            let raw = try await fetchJson(
+                path: WeiboEndpoints.config,
+                overrideCookie: cookie,
+                allowBridgeFallback: false,
+                notifyAuthExpired: false
+            )
+            if let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
+                resolved = info
+            }
+        } catch {
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                desktopAuthFailureReason = error.localizedDescription
+            }
         }
 
         // 2. Fallback to m.weibo.cn/api/config (exact same fallback as original Android WeiboWebSession)
@@ -333,9 +403,21 @@ final class WeiboClient {
                 var req = URLRequest(url: url)
                 req.httpMethod = "GET"
                 applyHeaders(to: &req, cookie: mobileCookie, referer: "https://m.weibo.cn/", origin: "https://m.weibo.cn")
-                if let raw = try? await perform(req, mergeResponseCookies: false),
-                   let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
-                    resolved = info
+                do {
+                    let raw = try await perform(
+                        req,
+                        mergeResponseCookies: false,
+                        expectJson: true,
+                        checkMobileConfigLogin: true,
+                        notifyAuthExpired: false
+                    )
+                    if let info = WeiboJsonParser.parseCurrentUserConfig(raw) {
+                        resolved = info
+                    }
+                } catch {
+                    if WeiboAuthDetection.isAuthExpiredError(error) {
+                        mobileAuthFailureReason = error.localizedDescription
+                    }
                 }
             }
         }
@@ -346,6 +428,15 @@ final class WeiboClient {
         }
 
         guard var info = resolved else {
+            if desktopAuthFailureReason != nil && mobileAuthFailureReason != nil {
+                if isProbingActiveSession {
+                    accountStore.markCurrentSessionAuthExpired(
+                        reason: "config-probe-both-expired",
+                        expectedSessionEpoch: probeEpoch
+                    )
+                }
+                throw WeiboClientError.authExpired("config-probe-both-expired")
+            }
             throw WeiboClientError.serverError("未能读取当前账号信息，请确认已完成登录")
         }
 
@@ -355,7 +446,9 @@ final class WeiboClient {
                 path: WeiboEndpoints.profileInfo,
                 params: ["uid": info.uid],
                 referer: "https://weibo.com/u/\(info.uid)",
-                overrideCookie: cookie
+                overrideCookie: cookie,
+                allowBridgeFallback: false,
+                notifyAuthExpired: false
             ),
             let profile = WeiboJsonParser.parseUserProfile(profileRaw) {
                 info = (
@@ -385,6 +478,9 @@ final class WeiboClient {
                 return parsed.groups
             }
         } catch {
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                throw error
+            }
             // Fall through to profile/getGroups
         }
         let fallbackRaw = try await fetchJson(
@@ -671,6 +767,9 @@ final class WeiboClient {
                     if error is CancellationError || (error as? URLError)?.code == .cancelled {
                         throw error
                     }
+                    if WeiboAuthDetection.isAuthExpiredError(error) {
+                        throw error
+                    }
                     lastError = error
                 }
             }
@@ -704,6 +803,9 @@ final class WeiboClient {
                     if error is CancellationError || (error as? URLError)?.code == .cancelled {
                         throw error
                     }
+                    if WeiboAuthDetection.isAuthExpiredError(error) {
+                        throw error
+                    }
                     lastError = error
                 }
             }
@@ -729,7 +831,13 @@ final class WeiboClient {
 
         case .specialFollowing:
             if specialFollowGid == nil {
-                _ = try? await loadTimelineGroups()
+                do {
+                    _ = try await loadTimelineGroups()
+                } catch {
+                    if WeiboAuthDetection.isAuthExpiredError(error) {
+                        throw error
+                    }
+                }
             }
             guard let gid = specialFollowGid, !gid.isEmpty else {
                 throw WeiboClientError.serverError("尚未找到特别关注分组")
@@ -1032,7 +1140,7 @@ final class WeiboClient {
         mweiboSessionBootstrapped = true
     }
 
-    private func requestMweiboConfig() async throws -> (loggedIn: Bool, st: String?) {
+    private func requestMweiboConfig() async throws -> (loggedIn: Bool, st: String?, authExpiredReason: String?) {
         guard let configUrl = URL(string: "https://m.weibo.cn/api/config") else {
             throw WeiboClientError.invalidURL
         }
@@ -1046,15 +1154,25 @@ final class WeiboClient {
         guard let http = response as? HTTPURLResponse else {
             throw WeiboClientError.serverError("网络响应异常")
         }
-        await captureMweiboResponseCookies(from: http, url: configUrl)
         let cfgRaw = String(data: data, encoding: .utf8) ?? ""
+        let authReason = WeiboAuthDetection.detectAuthExpiredInHttp(
+            statusCode: http.statusCode,
+            locationHeader: http.value(forHTTPHeaderField: "Location"),
+            finalUrl: http.url?.absoluteString ?? configUrl.absoluteString,
+            body: cfgRaw,
+            expectJson: true,
+            checkMobileConfigLogin: true
+        )
+        if authReason == nil {
+            await captureMweiboResponseCookies(from: http, url: configUrl)
+        }
         guard (200...299).contains(http.statusCode),
               !cfgRaw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") else {
-            return (false, nil)
+            return (false, nil, authReason)
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let inner = json["data"] as? [String: Any] else {
-            return (false, nil)
+            return (false, nil, authReason)
         }
         let st = (inner["st"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let st, !st.isEmpty {
@@ -1068,10 +1186,11 @@ final class WeiboClient {
             if let uidNum = inner["uid"] as? NSNumber, uidNum.int64Value > 0 { return true }
             return false
         }()
-        return (loginFlag, (st?.isEmpty == false) ? st : mweiboCookies["XSRF-TOKEN"])
+        return (loginFlag, (st?.isEmpty == false) ? st : mweiboCookies["XSRF-TOKEN"], authReason)
     }
 
     private func fetchMweiboStToken(forceBootstrap: Bool = false) async throws -> String {
+        let requestEpoch = accountStore.sessionEpoch
         if forceBootstrap || !mweiboSessionBootstrapped {
             await bootstrapMweiboSession()
         }
@@ -1086,7 +1205,9 @@ final class WeiboClient {
             return st
         }
         if !result.loggedIn {
-            throw WeiboClientError.serverError("移动端发博登录态未同步，请在设置中重新登录或切换账号后重试")
+            let reason = result.authExpiredReason ?? "mweibo-st-not-logged-in"
+            accountStore.markCurrentSessionAuthExpired(reason: reason, expectedSessionEpoch: requestEpoch)
+            throw WeiboClientError.authExpired(reason)
         }
         throw WeiboClientError.serverError("无法获取发布凭据，请稍后重试")
     }
@@ -1194,12 +1315,23 @@ final class WeiboClient {
         append("\r\n--\(boundary)--\r\n")
         req.httpBody = body
 
+        let requestEpoch = accountStore.sessionEpoch
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw WeiboClientError.serverError("网络响应异常")
         }
-        await captureMweiboResponseCookies(from: http, url: url)
         let raw = String(data: data, encoding: .utf8) ?? ""
+        if let authReason = WeiboAuthDetection.detectAuthExpiredInHttp(
+            statusCode: http.statusCode,
+            locationHeader: http.value(forHTTPHeaderField: "Location"),
+            finalUrl: http.url?.absoluteString ?? url.absoluteString,
+            body: raw,
+            expectJson: true
+        ) {
+            accountStore.markCurrentSessionAuthExpired(reason: "mweibo-upload:\(authReason)", expectedSessionEpoch: requestEpoch)
+            throw WeiboClientError.authExpired(authReason)
+        }
+        await captureMweiboResponseCookies(from: http, url: url)
         guard (200...299).contains(http.statusCode),
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<"),
               let picId = parsePicUploadId(from: raw) else {
@@ -1209,8 +1341,15 @@ final class WeiboClient {
     }
 
     func uploadStatusImage(_ jpegData: Data) async throws -> String {
-        if let desktopPicId = try? await uploadImageViaDesktopPicUpload(jpegData), !desktopPicId.isEmpty {
-            return desktopPicId
+        do {
+            let desktopPicId = try await uploadImageViaDesktopPicUpload(jpegData)
+            if !desktopPicId.isEmpty {
+                return desktopPicId
+            }
+        } catch {
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                throw error
+            }
         }
         return try await uploadImageViaMweibo(jpegData)
     }
@@ -1248,14 +1387,26 @@ final class WeiboClient {
         }.joined(separator: "&")
         req.httpBody = body.data(using: .utf8)
 
+        let requestEpoch = accountStore.sessionEpoch
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw WeiboClientError.serverError("网络响应异常")
         }
-        await captureMweiboResponseCookies(from: http, url: postUrl)
         let raw = String(data: data, encoding: .utf8) ?? ""
+        let locationHeader = http.value(forHTTPHeaderField: "Location")
+        if let authReason = WeiboAuthDetection.detectAuthExpiredInHttp(
+            statusCode: http.statusCode,
+            locationHeader: locationHeader,
+            finalUrl: http.url?.absoluteString ?? postUrl.absoluteString,
+            body: raw,
+            expectJson: true
+        ) {
+            accountStore.markCurrentSessionAuthExpired(reason: "mweibo-post:\(authReason)", expectedSessionEpoch: requestEpoch)
+            throw WeiboClientError.authExpired(authReason)
+        }
+        await captureMweiboResponseCookies(from: http, url: postUrl)
         guard (200...299).contains(http.statusCode) else {
-            throw WeiboClientError.httpError(http.statusCode, String(raw.prefix(80)))
+            throw WeiboClientError.httpError(http.statusCode, locationHeader ?? String(raw.prefix(120)))
         }
         if raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
             throw WeiboClientError.htmlResponse
@@ -1275,6 +1426,9 @@ final class WeiboClient {
             try WeiboJsonParser.assertMutationSuccess(raw, defaultError: "微博发布失败")
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            if WeiboAuthDetection.isAuthExpiredError(error) || accountStore.isCurrentSessionInvalidated {
                 throw error
             }
             let lower = error.localizedDescription.lowercased()

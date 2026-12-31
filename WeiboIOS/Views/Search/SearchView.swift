@@ -622,14 +622,22 @@ struct SearchView: View {
     private func loadHot(personal: Bool) async {
         if personal {
             isLoadingPersonalHot = true
-            if let list = try? await holder.client.loadHotSearch(personal: true) {
-                personalHotItems = list
+            do {
+                personalHotItems = try await holder.client.loadHotSearch(personal: true)
+            } catch {
+                if WeiboAuthDetection.isAuthExpiredError(error) {
+                    accountStore.markCurrentSessionAuthExpired(reason: "search-personal-hot-auth-expired")
+                }
             }
             isLoadingPersonalHot = false
         } else {
             isLoadingHot = true
-            if let list = try? await holder.client.loadHotSearch(personal: false) {
-                hotItems = list
+            do {
+                hotItems = try await holder.client.loadHotSearch(personal: false)
+            } catch {
+                if WeiboAuthDetection.isAuthExpiredError(error) {
+                    accountStore.markCurrentSessionAuthExpired(reason: "search-hot-auth-expired")
+                }
             }
             isLoadingHot = false
         }
@@ -645,14 +653,36 @@ struct SearchView: View {
         resultNextPage = 1
         history = SearchHistoryStore.shared.touchQuery(trimmed)
 
-        if searchMode == .user {
-            resultPosts = []
-            resultUsers = (try? await holder.client.searchUsers(query: trimmed, page: 1)) ?? []
-        } else {
-            resultUsers = []
-            let page = try? await holder.client.searchStatuses(query: trimmed, sort: weiboSort, page: 1)
-            resultPosts = page?.items ?? []
-            resultNextPage = page?.nextCursor.flatMap(Int.init)
+        do {
+            if searchMode == .user {
+                resultPosts = []
+                resultUsers = try await holder.client.searchUsers(query: trimmed, page: 1)
+            } else {
+                resultUsers = []
+                let page = try await holder.client.searchStatuses(query: trimmed, sort: weiboSort, page: 1)
+                resultPosts = page.items
+                resultNextPage = page.nextCursor.flatMap(Int.init)
+            }
+        } catch {
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                if WeiboAuthDetection.isAuthExpiredError(error) {
+                    accountStore.markCurrentSessionAuthExpired(reason: "search-submit-auth-expired")
+                    if !coordinator.showAuthExpiredAlert {
+                        coordinator.showToast("登录状态已失效，请重新登录", allowWhenSignedOut: true)
+                    }
+                } else {
+                    let msg = UserFriendlyMessages.sanitizeError(error, fallback: "搜索失败，请稍后重试")
+                    if !msg.isEmpty {
+                        coordinator.showToast(msg, isLoggedIn: accountStore.isLoggedIn)
+                    }
+                }
+            }
+            if searchMode == .user {
+                resultUsers = []
+            } else {
+                resultPosts = []
+                resultNextPage = nil
+            }
         }
         isSearching = false
     }
@@ -661,11 +691,16 @@ struct SearchView: View {
         guard !isLoadingMore, !isSearching, searchMode == .weibo,
               let activeQuery, let next = resultNextPage else { return }
         isLoadingMore = true
-        if let page = try? await holder.client.searchStatuses(query: activeQuery, sort: weiboSort, page: next) {
+        do {
+            let page = try await holder.client.searchStatuses(query: activeQuery, sort: weiboSort, page: next)
             let existing = Set(resultPosts.map(\.id))
             let added = page.items.filter { !existing.contains($0.id) }
             resultPosts.append(contentsOf: added)
             resultNextPage = added.isEmpty ? nil : page.nextCursor.flatMap(Int.init)
+        } catch {
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                accountStore.markCurrentSessionAuthExpired(reason: "search-loadmore-auth-expired")
+            }
         }
         isLoadingMore = false
     }

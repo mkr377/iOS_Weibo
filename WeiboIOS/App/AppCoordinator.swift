@@ -14,6 +14,12 @@ final class AppCoordinator {
 
     var showLoginSheet: Bool = false
     var addingSecondaryAccount: Bool = false
+    var reloginMode: Bool = false
+
+    var showAuthExpiredAlert: Bool = false
+    var authExpiredBannerVisible: Bool = false
+    var authExpiredMessage: String = "当前微博登录授权已失效，请重新登录以继续浏览和互动。"
+    private var authExpiredAlertShownForEpoch: Int?
 
     var galleryPresentation: GalleryPresentation?
     var hiddenGallerySource: GallerySourceIdentity?
@@ -63,9 +69,37 @@ final class AppCoordinator {
         selectedTab = .search
     }
 
-    func openLogin(addingSecondary: Bool = false) {
+    func openLogin(addingSecondary: Bool = false, relogin: Bool = false) {
         addingSecondaryAccount = addingSecondary
+        reloginMode = relogin
+        showAuthExpiredAlert = false
         showLoginSheet = true
+    }
+
+    func openRelogin() {
+        openLogin(addingSecondary: false, relogin: true)
+    }
+
+    func handleAuthExpired(reason: String? = nil, sessionEpoch: Int, hasActiveAccount: Bool) {
+        guard hasActiveAccount else { return }
+        if showLoginSheet { return }
+        authExpiredBannerVisible = true
+        timelineMenuExpanded = false
+        if authExpiredAlertShownForEpoch != sessionEpoch {
+            authExpiredAlertShownForEpoch = sessionEpoch
+            showAuthExpiredAlert = true
+        }
+    }
+
+    func dismissAuthExpiredAlert() {
+        showAuthExpiredAlert = false
+    }
+
+    func clearAuthExpiredNotice() {
+        showAuthExpiredAlert = false
+        authExpiredBannerVisible = false
+        authExpiredAlertShownForEpoch = nil
+        reloginMode = false
     }
 
     func openGallery(
@@ -144,9 +178,12 @@ final class AppCoordinator {
     }
 
     func showToast(_ rawMessage: String, isLoggedIn: Bool = true, allowWhenSignedOut: Bool = false) {
-        if !isLoggedIn && !allowWhenSignedOut { return }
         let clean = UserFriendlyMessages.sanitize(rawMessage, fallback: rawMessage)
         guard !clean.isEmpty else { return }
+        if showAuthExpiredAlert && UserFriendlyMessages.isAuthRelatedMessage(clean) {
+            return
+        }
+        if !isLoggedIn && !allowWhenSignedOut { return }
         let now = Date()
         if lastToastText == clean && now.timeIntervalSince(lastToastAt) < 4.0 {
             return
@@ -187,6 +224,7 @@ final class AppCoordinator {
     }
 
     func resetForAccountChange(uid: String?) {
+        clearAuthExpiredNotice()
         timelineMenuExpanded = false
         isTabBarHiddenByScroll = false
         tabNavDepth = [:]

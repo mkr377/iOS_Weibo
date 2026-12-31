@@ -141,14 +141,18 @@ struct SettingsView: View {
 
     private var accountCard: some View {
         let active = accountStore.activeAccount
+        let isAuthExpired = accountStore.isCurrentSessionInvalidated && active != nil
         let status: String = {
+            if isAuthExpired { return "授权已失效" }
             if accountStore.isLoggedIn && accountStore.accounts.count > 1 { return "\(accountStore.accounts.count) 个账号" }
             if accountStore.isLoggedIn { return "已登录" }
             if !accountStore.accounts.isEmpty { return "已退出" }
             return "未登录"
         }()
         let subtitle: String = {
-            if let active { return active.screenName }
+            if let active {
+                return isAuthExpired ? "\(active.screenName) · 登录状态已失效，请重新登录" : active.screenName
+            }
             if !accountStore.accounts.isEmpty { return "已退出登录，点击可切换或重新登录" }
             return "登录微博以读取主页、信息流与评论"
         }()
@@ -158,6 +162,7 @@ struct SettingsView: View {
                 title: "账号管理",
                 subtitle: subtitle,
                 trailingText: status,
+                trailingColor: isAuthExpired ? AppPalette.destructiveRed : nil,
                 expanded: $accountExpanded
             )
 
@@ -167,13 +172,18 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     ForEach(accountStore.accounts) { account in
                         let isActive = account.uid == accountStore.activeUid
+                        let isExpiredActive = isActive && isAuthExpired
                         HStack(spacing: 11) {
                             Button {
-                                Task {
-                                    holder.client.resetSessionCache()
-                                    await accountStore.switchAccount(to: account.uid)
-                                    coordinator.resetForAccountChange(uid: account.uid)
-                                    coordinator.showToast("已切换至 \(account.screenName)")
+                                if isExpiredActive {
+                                    coordinator.openRelogin()
+                                } else {
+                                    Task {
+                                        holder.client.resetSessionCache()
+                                        await accountStore.switchAccount(to: account.uid)
+                                        coordinator.resetForAccountChange(uid: account.uid)
+                                        coordinator.showToast("已切换至 \(account.screenName)")
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 11) {
@@ -182,12 +192,20 @@ struct SettingsView: View {
                                         Text(account.screenName)
                                             .font(.system(size: 15, weight: isActive ? .semibold : .regular))
                                             .foregroundStyle(AppPalette.primaryText(colorScheme))
-                                        Text(isActive ? "当前使用中" : "点击切换账号")
+                                        Text(isExpiredActive ? "授权已失效，点击重新登录" : (isActive ? "当前使用中" : "点击切换账号"))
                                             .font(.system(size: 11.5))
-                                            .foregroundStyle(isActive ? theme.accentColor : AppPalette.secondaryText(colorScheme))
+                                            .foregroundStyle(
+                                                isExpiredActive
+                                                    ? AppPalette.destructiveRed
+                                                    : (isActive ? theme.accentColor : AppPalette.secondaryText(colorScheme))
+                                            )
                                     }
                                     Spacer()
-                                    if isActive {
+                                    if isExpiredActive {
+                                        Image(systemName: "exclamationmark.circle.fill")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(AppPalette.destructiveRed)
+                                    } else if isActive {
                                         Image(systemName: "checkmark")
                                             .font(.system(size: 13, weight: .bold))
                                             .foregroundStyle(theme.accentColor)
@@ -215,9 +233,13 @@ struct SettingsView: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            coordinator.openLogin(addingSecondary: accountStore.isLoggedIn)
+                            if isAuthExpired {
+                                coordinator.openRelogin()
+                            } else {
+                                coordinator.openLogin(addingSecondary: accountStore.isLoggedIn)
+                            }
                         } label: {
-                            Text(accountStore.isLoggedIn ? "添加账号" : "立即登录")
+                            Text(isAuthExpired ? "重新登录" : (accountStore.isLoggedIn ? "添加账号" : "立即登录"))
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(theme.currentSwatch.readableForeground)
                                 .frame(maxWidth: .infinity)
@@ -226,7 +248,7 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if accountStore.isLoggedIn {
+                        if accountStore.activeAccount != nil {
                             Button {
                                 showLogoutConfirm = true
                             } label: {
@@ -704,6 +726,7 @@ struct SettingsView: View {
         title: String,
         subtitle: String,
         trailingText: String?,
+        trailingColor: Color? = nil,
         expanded: Binding<Bool>
     ) -> some View {
         Button {
@@ -724,8 +747,8 @@ struct SettingsView: View {
                 Spacer()
                 if let trailingText {
                     Text(trailingText)
-                        .font(.system(size: 13))
-                        .foregroundStyle(AppPalette.secondaryText(colorScheme))
+                        .font(.system(size: 13, weight: trailingColor != nil ? .semibold : .regular))
+                        .foregroundStyle(trailingColor ?? AppPalette.secondaryText(colorScheme))
                 }
                 Image("ic_chevron_down")
                     .renderingMode(.template)

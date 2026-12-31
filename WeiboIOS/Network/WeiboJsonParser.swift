@@ -162,6 +162,9 @@ enum WeiboJsonParser {
     // MARK: - Mutation Validation
 
     static func assertMutationSuccess(_ raw: String, defaultError: String) throws {
+        if let authReason = WeiboAuthDetection.detectAuthExpiredInJson(raw) {
+            throw WeiboClientError.authExpired(authReason)
+        }
         guard let root = jsonObject(from: raw) else {
             throw WeiboClientError.serverError(defaultError)
         }
@@ -172,6 +175,9 @@ enum WeiboJsonParser {
             ?? stringValue(root["message"])
             ?? stringValue(root["error"])
             ?? defaultError
+        if WeiboAuthDetection.isAuthHintMessage(msg) {
+            throw WeiboClientError.authExpired(msg)
+        }
         throw WeiboClientError.serverError(UserFriendlyMessages.sanitize(msg, fallback: defaultError))
     }
 
@@ -365,6 +371,9 @@ enum WeiboJsonParser {
     /// Returns a server error message if the JSON explicitly rejected the request (`ok != 1`)
     /// and returned no timeline entries. Prevents failed/expired sessions from looking like empty feeds.
     static func timelineRejectionReason(_ raw: String) -> String? {
+        if let authReason = WeiboAuthDetection.detectAuthExpiredInJson(raw) {
+            return "登录状态已失效(\(authReason))"
+        }
         guard let root = jsonObject(from: raw) else {
             return "微博接口响应解析失败"
         }

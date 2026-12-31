@@ -52,12 +52,20 @@ struct HomeTimelineView: View {
             ZStack {
                 AppPalette.background(colorScheme).ignoresSafeArea()
 
-                if !accountStore.isLoggedIn {
+                if !accountStore.isLoggedIn && !(accountStore.isCurrentSessionInvalidated && !items.isEmpty) {
+                    let isAuthExpired = accountStore.isCurrentSessionInvalidated && accountStore.activeAccount != nil
                     BrandLoginPrompt(
-                        title: "登录微博",
-                        subtitle: "登录后即可浏览关注动态、自定义分组与完整互动功能"
+                        title: isAuthExpired ? "微博授权已失效" : "登录微博",
+                        subtitle: isAuthExpired
+                            ? "当前账号的登录凭证已过期，重新登录后即可恢复浏览与互动"
+                            : "登录后即可浏览关注动态、自定义分组与完整互动功能",
+                        actionLabel: isAuthExpired ? "重新登录" : "立即登录"
                     ) {
-                        coordinator.openLogin(addingSecondary: false)
+                        if isAuthExpired {
+                            coordinator.openRelogin()
+                        } else {
+                            coordinator.openLogin(addingSecondary: false)
+                        }
                     }
                 } else {
                     feedScrollView
@@ -287,6 +295,10 @@ struct HomeTimelineView: View {
     }
 
     private func loadChannelFromCacheThenRefresh() async {
+        if accountStore.isCurrentSessionInvalidated {
+            isLoading = false
+            return
+        }
         guard accountStore.isLoggedIn, let uid = accountStore.activeUid else {
             loadedChannelKey = nil
             items = []
@@ -447,6 +459,14 @@ struct HomeTimelineView: View {
     }
 
     private func refresh(showToast: Bool, generation: Int? = nil) async {
+        if accountStore.isCurrentSessionInvalidated {
+            accountStore.markCurrentSessionAuthExpired(reason: "home-refresh-invalidated")
+            if showToast && !coordinator.showAuthExpiredAlert {
+                coordinator.showToast("登录状态已失效，请重新登录", allowWhenSignedOut: true)
+            }
+            isLoading = false
+            return
+        }
         guard accountStore.isLoggedIn, let uid = accountStore.activeUid else { return }
         let selection = coordinator.timelineSelection
         let channelKey = "\(selection.cacheKey)-\(uid)-\(accountStore.sessionEpoch)"
@@ -497,9 +517,16 @@ struct HomeTimelineView: View {
                 if expectedGen == refreshGeneration { isLoading = false }
                 return
             }
-            let msg = UserFriendlyMessages.sanitizeError(error, fallback: "刷新失败，请稍后重试")
-            if !msg.isEmpty {
-                coordinator.showToast(msg, isLoggedIn: accountStore.isLoggedIn)
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                accountStore.markCurrentSessionAuthExpired(reason: "home-refresh-auth-expired")
+                if !coordinator.showAuthExpiredAlert && showToast {
+                    coordinator.showToast("登录状态已失效，请重新登录", allowWhenSignedOut: true)
+                }
+            } else {
+                let msg = UserFriendlyMessages.sanitizeError(error, fallback: "刷新失败，请稍后重试")
+                if !msg.isEmpty {
+                    coordinator.showToast(msg, isLoggedIn: accountStore.isLoggedIn)
+                }
             }
         }
         if expectedGen == refreshGeneration {
@@ -508,6 +535,7 @@ struct HomeTimelineView: View {
     }
 
     private func loadMore() async {
+        if accountStore.isCurrentSessionInvalidated { return }
         guard accountStore.isLoggedIn, !isLoadingMore, !isLoading, let cursor = nextCursor else { return }
         let selection = coordinator.timelineSelection
         isLoadingMore = true
@@ -524,6 +552,12 @@ struct HomeTimelineView: View {
             items.append(contentsOf: appended)
             nextCursor = appended.isEmpty ? nil : page.nextCursor
         } catch {
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                accountStore.markCurrentSessionAuthExpired(reason: "home-loadmore-auth-expired")
+                if !coordinator.showAuthExpiredAlert {
+                    coordinator.showToast("登录状态已失效，请重新登录", allowWhenSignedOut: true)
+                }
+            }
             // Preserve existing timeline on pagination errors
         }
         isLoadingMore = false
@@ -533,9 +567,15 @@ struct HomeTimelineView: View {
         guard !expandingIds.contains(target.id) else { return }
         expandingIds.insert(target.id)
         defer { expandingIds.remove(target.id) }
-        if let full = try? await holder.client.expandLongText(statusId: target.statusId),
-           let idx = items.firstIndex(where: { $0.id == target.id }) {
-            items[idx] = items[idx].updatingText(full, isLongText: false, requiresFetch: false)
+        do {
+            if let full = try await holder.client.expandLongText(statusId: target.statusId),
+               let idx = items.firstIndex(where: { $0.id == target.id }) {
+                items[idx] = items[idx].updatingText(full, isLongText: false, requiresFetch: false)
+            }
+        } catch {
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                accountStore.markCurrentSessionAuthExpired(reason: "home-longtext-auth-expired")
+            }
         }
     }
 

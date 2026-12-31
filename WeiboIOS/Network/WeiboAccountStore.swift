@@ -14,15 +14,51 @@ final class WeiboAccountStore {
     var activeUid: String?
     /// Increments whenever the active session changes (login, switch, logout) so views reset cleanly.
     var sessionEpoch: Int = 0
+    /// Stores the `SUB` token of a session confirmed expired by Weibo servers so `isLoggedIn`
+    /// reflects server-side revocation while preserving `activeAccount` for relogin UX.
+    private(set) var invalidatedSubToken: String?
+    /// Temporarily suppresses global auth-expiry marking/notifications during interactive login verification.
+    @ObservationIgnored var suppressAuthExpiredNotifications: Bool = false
+    /// Called on the main actor when the active account's session is confirmed expired.
+    @ObservationIgnored var onAuthExpired: (@MainActor (String) -> Void)?
 
     var activeAccount: SavedAccount? {
         guard let activeUid, !activeUid.isEmpty else { return nil }
         return accounts.first { $0.uid == activeUid }
     }
 
+    var activeSubToken: String? {
+        guard let cookie = activeAccount?.cookieHeader else { return nil }
+        return Self.extractCookieValue(cookie, name: "SUB")
+    }
+
+    var isCurrentSessionInvalidated: Bool {
+        guard let activeSub = activeSubToken, let invalidated = invalidatedSubToken else {
+            return false
+        }
+        return activeSub == invalidated
+    }
+
     var isLoggedIn: Bool {
         guard let cookie = activeAccount?.cookieHeader else { return false }
-        return Self.hasAuthenticatedCookie(cookie)
+        guard Self.hasAuthenticatedCookie(cookie) else { return false }
+        return !isCurrentSessionInvalidated
+    }
+
+    func markCurrentSessionAuthExpired(reason: String, expectedSessionEpoch: Int? = nil) {
+        guard !suppressAuthExpiredNotifications else { return }
+        if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
+            return
+        }
+        guard let activeSub = activeSubToken, !activeSub.isEmpty else { return }
+        if invalidatedSubToken != activeSub {
+            invalidatedSubToken = activeSub
+        }
+        onAuthExpired?(reason)
+    }
+
+    func clearInvalidatedSessionState() {
+        invalidatedSubToken = nil
     }
 
     init() {
@@ -209,6 +245,7 @@ final class WeiboAccountStore {
             await syncRawCookiesToWKWebView(webCookiesToSync)
         }
         await syncCookieHeaderToWKWebView(finalHeader)
+        invalidatedSubToken = nil
         activeUid = uid
         sessionEpoch += 1
         save()
@@ -220,6 +257,11 @@ final class WeiboAccountStore {
         guard let uid = activeUid,
               let index = accounts.firstIndex(where: { $0.uid == uid }) else {
             return
+        }
+        if let newSub = Self.extractCookieValue(cleanHeader, name: "SUB"),
+           let invalidated = invalidatedSubToken,
+           newSub != invalidated {
+            invalidatedSubToken = nil
         }
         accounts[index].cookieHeader = cleanHeader
         accounts[index].updatedAt = Date()
@@ -288,6 +330,11 @@ final class WeiboAccountStore {
             .map { "\($0.key)=\($0.value)" }
             .joined(separator: "; ")
         guard Self.hasAuthenticatedCookie(merged) else { return }
+        if let newSub = Self.extractCookieValue(merged, name: "SUB"),
+           let invalidated = invalidatedSubToken,
+           newSub != invalidated {
+            invalidatedSubToken = nil
+        }
         accounts[index].cookieHeader = merged
         accounts[index].updatedAt = Date()
         save()
@@ -297,6 +344,7 @@ final class WeiboAccountStore {
         guard let target = accounts.first(where: { $0.uid == uid }) else { return }
         await clearWKWebViewSessionData()
         await syncCookieHeaderToWKWebView(target.cookieHeader)
+        invalidatedSubToken = nil
         activeUid = uid
         sessionEpoch += 1
         save()
@@ -304,6 +352,7 @@ final class WeiboAccountStore {
 
     /// Sign out of the active account while keeping saved accounts list intact unless removed.
     func logoutCurrentAccount() async {
+        invalidatedSubToken = nil
         activeUid = nil
         sessionEpoch += 1
         save()
@@ -315,6 +364,7 @@ final class WeiboAccountStore {
         let wasActive = (activeUid == uid)
         accounts.removeAll { $0.uid == uid }
         if wasActive {
+            invalidatedSubToken = nil
             activeUid = accounts.first?.uid
             sessionEpoch += 1
         }

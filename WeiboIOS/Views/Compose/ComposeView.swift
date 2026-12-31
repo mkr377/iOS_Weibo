@@ -55,11 +55,19 @@ struct ComposeView: View {
     var body: some View {
         Group {
             if isEmbeddedTab && !accountStore.isLoggedIn {
+                let isAuthExpired = accountStore.isCurrentSessionInvalidated && accountStore.activeAccount != nil
                 BrandLoginPrompt(
-                    title: "登录后发微博",
-                    subtitle: "登录微博账号即可发布图文、动态与互动"
+                    title: isAuthExpired ? "微博授权已失效" : "登录后发微博",
+                    subtitle: isAuthExpired
+                        ? "当前账号的登录凭证已过期，重新登录后即可继续发布图文与动态"
+                        : "登录微博账号即可发布图文、动态与互动",
+                    actionLabel: isAuthExpired ? "重新登录" : "立即登录"
                 ) {
-                    coordinator.openLogin(addingSecondary: false)
+                    if isAuthExpired {
+                        coordinator.openRelogin()
+                    } else {
+                        coordinator.openLogin(addingSecondary: false)
+                    }
                 }
             } else {
                 composerBody

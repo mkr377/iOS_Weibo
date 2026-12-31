@@ -9,11 +9,13 @@ import WebKit
 final class WeiboDesktopBridge: NSObject {
     private let accountStore: WeiboAccountStore
     private(set) var webView: WKWebView?
+    private(set) var isRedirectedToLogin = false
     private var isWeiboOriginReady = false
     private var lastSyncedCookieSignature: String = ""
     private var readyContinuation: [CheckedContinuation<Bool, Never>] = []
     private var isLoadingHome = false
     private var loadGeneration = 0
+    private var loadSessionEpoch = 0
 
     init(accountStore: WeiboAccountStore) {
         self.accountStore = accountStore
@@ -37,6 +39,7 @@ final class WeiboDesktopBridge: NSObject {
 
     func resetSession() {
         loadGeneration += 1
+        isRedirectedToLogin = false
         isWeiboOriginReady = false
         isLoadingHome = false
         lastSyncedCookieSignature = ""
@@ -55,13 +58,16 @@ final class WeiboDesktopBridge: NSObject {
     /// `XSRF-TOKEN` and `WBPSESS`, then syncs the fresh `.weibo.com` cookies back to `WeiboAccountStore`.
     @discardableResult
     func ensureWeiboOriginReady(forceReload: Bool = false) async -> Bool {
-        guard let cookieHeader = accountStore.activeAccount?.cookieHeader,
+        guard !accountStore.isCurrentSessionInvalidated,
+              !isRedirectedToLogin,
+              let cookieHeader = accountStore.activeAccount?.cookieHeader,
               WeiboAccountStore.hasAuthenticatedCookie(cookieHeader) else {
             return false
         }
 
         let wv = attachWebViewIfNeeded()
         let onWeiboHost = (wv.url?.host?.lowercased().hasSuffix("weibo.com") == true)
+            && !WeiboAuthDetection.isLoginRedirectUrl(wv.url?.absoluteString)
 
         if !forceReload && isWeiboOriginReady && onWeiboHost && lastSyncedCookieSignature == cookieHeader {
             await harvestWeiboComCookies()
@@ -77,6 +83,7 @@ final class WeiboDesktopBridge: NSObject {
         isLoadingHome = true
         isWeiboOriginReady = false
         loadGeneration += 1
+        loadSessionEpoch = accountStore.sessionEpoch
         let expectedGen = loadGeneration
 
         // Seed only clean `.weibo.com` cookies into WKWebsiteDataStore before loading weibo.com
@@ -96,7 +103,9 @@ final class WeiboDesktopBridge: NSObject {
         let timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(10))
             guard let self, self.loadGeneration == expectedGen, self.isLoadingHome else { return }
-            let reachedWeibo = self.webView?.url?.host?.lowercased().hasSuffix("weibo.com") == true
+            let currentUrl = self.webView?.url?.absoluteString
+            let reachedWeibo = (self.webView?.url?.host?.lowercased().hasSuffix("weibo.com") == true)
+                && !WeiboAuthDetection.isLoginRedirectUrl(currentUrl)
             if reachedWeibo {
                 await self.harvestWeiboComCookies()
             }
@@ -119,6 +128,9 @@ final class WeiboDesktopBridge: NSObject {
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 throw error
             }
+            if WeiboAuthDetection.isAuthExpiredError(error) || accountStore.isCurrentSessionInvalidated || isRedirectedToLogin {
+                throw error
+            }
             // If the cached desktop page session expired in the background, reload https://weibo.com/
             // once to renew XSRF-TOKEN/WBPSESS and retry the same-origin fetch.
             return try await runBridgeFetch(path: path, params: params, forceReload: true)
@@ -126,7 +138,14 @@ final class WeiboDesktopBridge: NSObject {
     }
 
     private func runBridgeFetch(path: String, params: [String: String], forceReload: Bool) async throws -> String {
+        let requestEpoch = accountStore.sessionEpoch
+        if accountStore.isCurrentSessionInvalidated || isRedirectedToLogin {
+            throw WeiboClientError.authExpired("desktop-bridge-session-invalidated")
+        }
         let ready = await ensureWeiboOriginReady(forceReload: forceReload)
+        if accountStore.isCurrentSessionInvalidated || isRedirectedToLogin {
+            throw WeiboClientError.authExpired("desktop-bridge-redirected-to-login")
+        }
         guard ready, let wv = webView else {
             throw WeiboClientError.serverError("微博网页会话未就绪")
         }
@@ -168,13 +187,23 @@ final class WeiboDesktopBridge: NSObject {
             contentWorld: .page
         )
 
-        await harvestWeiboComCookies()
-
         guard let dict = rawResult as? [String: Any] else {
             throw WeiboClientError.serverError("微博接口响应异常")
         }
         let status = (dict["status"] as? NSNumber)?.intValue ?? 0
         let body = (dict["body"] as? String) ?? ""
+        let finalUrl = (dict["finalUrl"] as? String) ?? ""
+        if let authReason = WeiboAuthDetection.detectAuthExpiredInHttp(
+            statusCode: status,
+            locationHeader: nil,
+            finalUrl: finalUrl,
+            body: body,
+            expectJson: true
+        ) {
+            accountStore.markCurrentSessionAuthExpired(reason: "bridge:\(authReason)", expectedSessionEpoch: requestEpoch)
+            throw WeiboClientError.authExpired(authReason)
+        }
+        await harvestWeiboComCookies()
         guard (200...299).contains(status) else {
             throw WeiboClientError.httpError(status, String(body.prefix(80)))
         }
@@ -233,6 +262,13 @@ extension WeiboDesktopBridge: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        if let url = navigationAction.request.url,
+           navigationAction.targetFrame?.isMainFrame ?? true,
+           WeiboAuthDetection.isLoginRedirectUrl(url.absoluteString) {
+            handleLoginRedirect(generation: loadGeneration, reason: "bridge-nav-login-redirect")
+            decisionHandler(.cancel)
+            return
+        }
         let policy = WeiboWebViewGuard.handleNavigationAction(
             navigationAction,
             in: webView,
@@ -241,21 +277,38 @@ extension WeiboDesktopBridge: WKNavigationDelegate {
         decisionHandler(policy)
     }
 
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        if let url = webView.url, WeiboAuthDetection.isLoginRedirectUrl(url.absoluteString) {
+            handleLoginRedirect(generation: loadGeneration, reason: "bridge-server-login-redirect")
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let gen = self.loadGeneration
+        let urlString = webView.url?.absoluteString ?? ""
+        if WeiboAuthDetection.isLoginRedirectUrl(urlString) {
+            handleLoginRedirect(generation: gen, reason: "bridge-finish-login-redirect")
+            return
+        }
         let host = webView.url?.host?.lowercased() ?? ""
         let isWeiboDesktop = (host == "weibo.com" || host == "www.weibo.com")
-        let path = webView.url?.path ?? ""
         if isWeiboDesktop {
             Task { @MainActor in
                 // Give Weibo SPA a brief moment to settle XSRF-TOKEN/WBPSESS cookies if issued asynchronously
                 try? await Task.sleep(for: .milliseconds(250))
+                guard self.loadGeneration == gen, !self.isRedirectedToLogin else { return }
                 await self.harvestWeiboComCookies()
                 self.finishLoadingHome(success: true, generation: gen)
             }
-        } else if host.contains("passport.weibo.cn") || (host.contains("passport.weibo.com") && (path.contains("signin") || path.contains("visitor"))) {
-            self.finishLoadingHome(success: false, generation: gen)
         }
+    }
+
+    private func handleLoginRedirect(generation: Int, reason: String) {
+        guard generation == loadGeneration else { return }
+        let epoch = loadSessionEpoch
+        isRedirectedToLogin = true
+        finishLoadingHome(success: false, generation: generation)
+        accountStore.markCurrentSessionAuthExpired(reason: reason, expectedSessionEpoch: epoch)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

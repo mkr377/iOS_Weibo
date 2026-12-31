@@ -134,6 +134,7 @@ enum WeiboWebViewGuard {
 
 struct AccountLoginView: View {
     var addingSecondaryAccount: Bool = false
+    var reloginMode: Bool = false
     var onLoginSuccess: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -191,15 +192,20 @@ struct AccountLoginView: View {
                         onError: { msg in pageError = msg },
                         onNavigationActivity: { url in
                             guard let host = url?.host?.lowercased(), !host.isEmpty else { return }
-                            if (host == "weibo.com" || host == "www.weibo.com" || host == "m.weibo.cn") && !host.contains("passport") {
+                            let urlString = url?.absoluteString
+                            if (host == "weibo.com" || host == "www.weibo.com" || host == "m.weibo.cn")
+                                && !host.contains("passport")
+                                && !WeiboAuthDetection.isLoginRedirectUrl(urlString) {
                                 Task { await checkCookiesAndFinalize(manual: false, forceRetry: false) }
                             }
                         },
                         onPageFinished: { url in
                             pageError = nil
                             let host = url?.host?.lowercased() ?? ""
+                            let urlString = url?.absoluteString
                             let isLoggedInSurface = (host == "weibo.com" || host == "www.weibo.com" || host == "m.weibo.cn")
                                 && !host.contains("passport")
+                                && !WeiboAuthDetection.isLoginRedirectUrl(urlString)
                             if isLoggedInSurface {
                                 // Reset cooldown when weibo.com / m.weibo.cn finishes loading so a prior early attempt never locks out completion.
                                 lastAutoAttemptAt = .distantPast
@@ -232,9 +238,17 @@ struct AccountLoginView: View {
                 }
             }
         }
+        .onAppear {
+            accountStore.suppressAuthExpiredNotifications = true
+        }
+        .onDisappear {
+            accountStore.suppressAuthExpiredNotifications = false
+            coordinator.reloginMode = false
+        }
         .task {
             // LoginWKWebView uses an isolated non-persistent WKWebsiteDataStore so adding a secondary
             // account never collides with or wipes the active account's default WKWebView session.
+            accountStore.suppressAuthExpiredNotifications = true
             webCommand.loadInitial()
             await pollLoginCookies()
         }
@@ -264,7 +278,7 @@ struct AccountLoginView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(addingSecondaryAccount ? "添加微博账号" : "登录微博")
+                Text(reloginMode ? "重新登录微博" : (addingSecondaryAccount ? "添加微博账号" : "登录微博"))
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(AppPalette.primaryText(colorScheme))
                     .lineLimit(1)
@@ -467,10 +481,16 @@ struct AccountLoginView: View {
                 cookieHeader: finalCookieHeader,
                 webCookiesToSync: cookiesToSync
             )
+            let stayOnCurrentTab = reloginMode
             coordinator.resetForAccountChange(uid: info.uid)
-            coordinator.selectedTab = .home
+            if !stayOnCurrentTab {
+                coordinator.selectedTab = .home
+            } else {
+                coordinator.homeRefreshTrigger += 1
+                coordinator.profileRefreshTrigger += 1
+            }
             coordinator.showLoginSheet = false
-            coordinator.showToast("已登录 \(info.screenName)", allowWhenSignedOut: true)
+            coordinator.showToast(stayOnCurrentTab ? "已重新登录 \(info.screenName)" : "已登录 \(info.screenName)", allowWhenSignedOut: true)
             onLoginSuccess?()
             dismiss()
         } catch {
@@ -502,10 +522,12 @@ private final class LoginWebCommand {
     }
 
     var isSettledOnWeiboHome: Bool {
-        guard let webView, !webView.isLoading, let host = webView.url?.host?.lowercased() else {
+        guard let webView, !webView.isLoading, let url = webView.url, let host = url.host?.lowercased() else {
             return false
         }
-        return (host == "weibo.com" || host == "www.weibo.com") && !host.contains("passport")
+        return (host == "weibo.com" || host == "www.weibo.com")
+            && !host.contains("passport")
+            && !WeiboAuthDetection.isLoginRedirectUrl(url.absoluteString)
     }
 
     func loadInitial() {

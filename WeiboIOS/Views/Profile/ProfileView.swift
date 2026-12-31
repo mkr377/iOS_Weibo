@@ -254,19 +254,27 @@ struct ProfileView: View {
             }
         }
         activeRefreshTask = Task { @MainActor in
-            let succeeded = await loadProfile(force: true)
+            let outcome = await loadProfile(force: true)
             if showPullSpinner {
                 withAnimation(.easeOut(duration: 0.22)) {
                     isPullRefreshing = false
                 }
             }
             if showFeedback {
-                if succeeded {
+                switch outcome {
+                case .success:
                     let haptic = UINotificationFeedbackGenerator()
                     haptic.notificationOccurred(.success)
                     coordinator.showToast("已刷新")
-                } else {
-                    coordinator.showToast("刷新失败，请稍后重试", isLoggedIn: accountStore.isLoggedIn)
+                case .authExpired:
+                    accountStore.markCurrentSessionAuthExpired(reason: "profile-refresh-auth-expired")
+                    if !coordinator.showAuthExpiredAlert {
+                        coordinator.showToast("登录状态已失效，请重新登录", allowWhenSignedOut: true)
+                    }
+                case .failed(let message):
+                    if !message.isEmpty {
+                        coordinator.showToast(message, isLoggedIn: accountStore.isLoggedIn)
+                    }
                 }
             }
         }
@@ -735,12 +743,18 @@ struct ProfileView: View {
 
     // MARK: - Networking
 
+    private enum ProfileLoadOutcome {
+        case success
+        case authExpired
+        case failed(String)
+    }
+
     @discardableResult
-    private func loadProfile(force: Bool) async -> Bool {
-        guard !uid.isEmpty else { return false }
+    private func loadProfile(force: Bool) async -> ProfileLoadOutcome {
+        guard !uid.isEmpty else { return .failed("刷新失败，请稍后重试") }
         let loadKey = "\(uid)-\(accountStore.sessionEpoch)"
         if !force, loadedSessionKey == loadKey, profile != nil {
-            return true
+            return .success
         }
         let isAccountSwitch = loadedSessionKey != nil && loadedSessionKey != loadKey
         loadedSessionKey = loadKey
@@ -760,29 +774,75 @@ struct ProfileView: View {
         } else if !force, profile == nil, let cached = TimelineCacheStore.shared.readProfile(uid: uid) {
             profile = cached
         }
+        if accountStore.isCurrentSessionInvalidated {
+            isLoading = false
+            return .authExpired
+        }
         isLoading = true
         postsPage = 1
         postsHasMore = true
-        async let p = try? holder.client.loadUserProfile(uid: uid)
-        async let t = try? holder.client.loadUserTimeline(uid: uid, page: 1, originalOnly: false)
+        async let profileResult: Result<UserProfile, Error> = {
+            do {
+                return .success(try await holder.client.loadUserProfile(uid: uid))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let timelineResult: Result<TimelinePage, Error> = {
+            do {
+                return .success(try await holder.client.loadUserTimeline(uid: uid, page: 1, originalOnly: false))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        let (pResult, tResult) = await (profileResult, timelineResult)
         var anySucceeded = false
-        if let fetchedProfile = await p {
+        var hitAuthExpired = false
+        var firstError: Error?
+
+        switch pResult {
+        case .success(let fetchedProfile):
             profile = fetchedProfile
             TimelineCacheStore.shared.writeProfile(fetchedProfile)
             anySucceeded = true
+        case .failure(let error):
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                hitAuthExpired = true
+            } else if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                firstError = firstError ?? error
+            }
         }
-        if let timeline = await t {
+
+        switch tResult {
+        case .success(let timeline):
             posts = timeline.items.map { $0.normalizedForDisplay() }
             postsHasMore = timeline.nextCursor != nil && !timeline.items.isEmpty
             anySucceeded = true
+        case .failure(let error):
+            if WeiboAuthDetection.isAuthExpiredError(error) {
+                hitAuthExpired = true
+            } else if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                firstError = firstError ?? error
+            }
         }
+
         isLoading = false
+        if hitAuthExpired {
+            accountStore.markCurrentSessionAuthExpired(reason: "profile-load-auth-expired")
+            return .authExpired
+        }
         if selectedTab == .posts && originalPostsOnly {
             await loadOriginalPosts(refresh: true)
         } else {
             await loadTabIfNeeded(selectedTab, force: force)
         }
-        return anySucceeded
+        if anySucceeded {
+            return .success
+        }
+        if let firstError {
+            return .failed(UserFriendlyMessages.sanitizeError(firstError, fallback: "刷新失败，请稍后重试"))
+        }
+        return .failed("")
     }
 
     private func loadMorePosts() async {
